@@ -128,7 +128,7 @@ def make_video(
              "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "sine=frequency=440:sample_rate=48000",
              "-itsoffset", str(video_delay), "-i", str(plain),
              "-map", "1:v", "-map", "0:a", "-c:v", "copy", "-c:a", "aac", str(tmp)])
-        os.replace(tmp, path)
+        _publish(tmp, path)
         return path
     cmd = [ffmpeg_path(), "-hide_banner", "-v", "error", "-y"]
     cmd += ["-f", "lavfi", "-i", src]
@@ -160,8 +160,20 @@ def make_video(
         if got != Fraction(rate):
             tmp.unlink()
             raise RuntimeError(f"generator made {got} fps instead of {rate} for {path.name}")
-    os.replace(tmp, path)
+    _publish(tmp, path)
     return path
+
+
+def _publish(tmp: Path, path: Path) -> None:
+    """Move a finished test video into place. Parallel test workers may build
+    the same video at once; on Windows the loser cannot replace a file the
+    winner has open, so it just keeps the winner's (identical) file."""
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        if not path.exists():
+            raise
+        tmp.unlink()
 
 
 def _set_rotation(src: Path, dst: Path, cw: int) -> None:

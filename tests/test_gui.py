@@ -14,7 +14,9 @@ if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
 from helpers import make_video, verify  # noqa: E402
 from vsplit.gui import App  # noqa: E402
 
-pytestmark = pytest.mark.gui
+# All GUI tests share one Tk root in one worker: starting Tk over and over in
+# parallel processes is flaky on Windows CI.
+pytestmark = [pytest.mark.gui, pytest.mark.xdist_group("gui")]
 
 
 class FakeDialogs:
@@ -30,15 +32,23 @@ class FakeDialogs:
         return self.answer
 
 
-@pytest.fixture
-def app():
+@pytest.fixture(scope="module")
+def tk_root():
     root = tk.Tk()
     root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def app(tk_root):
+    window = tk.Toplevel(tk_root)
+    window.withdraw()
     dialogs = FakeDialogs()
-    a = App(root, ask=dialogs)
+    a = App(window, ask=dialogs)
     a.dialogs = dialogs
     yield a
-    root.destroy()
+    window.destroy()
 
 
 def pump(app, until, timeout=60):

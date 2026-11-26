@@ -217,6 +217,8 @@ class App:
         return self._worker is not None
 
     def _poll(self) -> None:
+        if not self.root.winfo_exists():
+            return
         try:
             while True:
                 ev = self._events.get_nowait()

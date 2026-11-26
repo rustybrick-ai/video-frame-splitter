@@ -8,7 +8,7 @@ version = "1.0.0"
 description = "Split a video into frames named by their exact time in seconds (120.000.png = 2 minutes in), with rotation."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []          # only ffmpeg + ffprobe on PATH
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -31,7 +31,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --dist loadgroup"
 markers = [
     "slow: long videos (precision over 20+ minutes)",
     "gui: needs tkinter and a display",
