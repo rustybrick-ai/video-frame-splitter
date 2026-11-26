@@ -38,7 +38,8 @@ from typing import Callable, List, Optional, Tuple
 
 from .errors import Cancelled, OutputConflict, VsplitError
 from .ffmpeg_tools import (
-    _CREATIONFLAGS, ffmpeg_path, ffmpeg_version, media_arg, passthrough_args, probe,
+    _CREATIONFLAGS, encoder_clock_args, ffmpeg_path, ffmpeg_version, media_arg,
+    passthrough_args, probe,
 )
 
 FORMATS = {
@@ -219,6 +220,7 @@ def split(
         "-map", f"0:{info.index}", "-an", "-sn", "-dn",
         "-vf", ",".join(vf),
         *passthrough_args(),
+        *encoder_clock_args(),
         *enc_args,
         "-f", "image2", pattern,
     ]
@@ -288,6 +290,19 @@ def split(
     if fps is not None and not info.fps:
         warnings.append("The video does not state its frame rate, so every frame was kept "
                         "instead of the requested fps; use every=K to choose.")
+    # A cut-off file (recording interrupted, copy incomplete) still carries its
+    # full index. Warn only when both the frame count and the playback length
+    # say frames are missing; edit lists and still-image tracks trip just one.
+    decoded_at_most = len(times) * K
+    few_frames = bool(info.nb_frames) and \
+        info.nb_frames - decoded_at_most > max(10, info.nb_frames // 20)
+    short = bool(info.file_duration) and \
+        info.file_duration - float(frames[-1].time) > max(1.0, info.file_duration / 20)
+    if few_frames and short:
+        warnings.append(
+            f"The file's index lists {info.nb_frames} frames but only about {decoded_at_most} "
+            "could be decoded. The file may be cut off or damaged (or an edit list hides "
+            "part of it).")
     if not info.has_real_timestamps:
         warnings.append(
             f"{video.name} is a raw '{info.container}' stream with no timestamps of its own; "
@@ -350,7 +365,8 @@ def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int, str]
     time_base: Optional[Fraction] = None
     try:
         for line in proc.stderr:  # type: ignore[union-attr]
-            tail.append(line)
+            if "Parsed_showinfo" not in line:
+                tail.append(line)       # keep ffmpeg's own messages for error reports
             if time_base is None:
                 m = _TB_RE.search(line)
                 if m and int(m.group(2)):

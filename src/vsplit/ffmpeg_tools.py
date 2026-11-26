@@ -80,6 +80,18 @@ def passthrough_args() -> list:
     return ["-fps_mode", "passthrough"]
 
 
+def encoder_clock_args() -> list:
+    """Make the image encoder use the video's own clock.
+
+    By default ffmpeg's encoder ticks at 1/average-fps. In a variable-frame-rate
+    video, frames closer together than that land on the same tick, and the JPEG
+    encoder then aborts ("Invalid pts"). The option is spelled ``-1`` before
+    ffmpeg 7 and ``demux`` from 7 on.
+    """
+    mm = ffmpeg_major_minor()
+    return ["-enc_time_base:v", "-1" if mm is not None and mm < (7, 0) else "demux"]
+
+
 def media_arg(path: Path) -> str:
     """Path as an ffmpeg URL that is never mistaken for an option or protocol.
 
@@ -92,6 +104,13 @@ def media_arg(path: Path) -> str:
     if sys.platform == "win32":
         return p
     return "file:" + p
+
+
+def _float_or_none(s) -> Optional[float]:
+    try:
+        return float(s) if s not in (None, "N/A") else None
+    except ValueError:
+        return None
 
 
 def _frac(s: Optional[str]) -> Fraction:
@@ -119,6 +138,7 @@ class VideoInfo:
     r_fps: Fraction          # 0 if unknown
     nb_frames: Optional[int]
     duration: Optional[float]
+    file_duration: Optional[float]   # playback length of the whole file (honours edit lists)
     rotation: int            # display rotation ffmpeg auto-applies (clockwise, 0/90/180/270)
 
     @property
@@ -179,11 +199,8 @@ def probe(video: Path) -> VideoInfo:
     s = max(streams, key=lambda s: (int(s.get("width") or 0) * int(s.get("height") or 0),
                                     -int(s["index"])))
     nb = s.get("nb_frames")
-    dur = s.get("duration") or (data.get("format") or {}).get("duration")
-    try:
-        duration = float(dur) if dur not in (None, "N/A") else None
-    except ValueError:
-        duration = None
+    fmt_dur = (data.get("format") or {}).get("duration")
+    duration = _float_or_none(s.get("duration") or fmt_dur)
     return VideoInfo(
         index=int(s["index"]),
         container=str((data.get("format") or {}).get("format_name") or "?"),
@@ -194,5 +211,6 @@ def probe(video: Path) -> VideoInfo:
         r_fps=_frac(s.get("r_frame_rate")),
         nb_frames=int(nb) if nb and str(nb).isdigit() and int(nb) > 0 else None,
         duration=duration,
+        file_duration=_float_or_none(fmt_dur),
         rotation=_rotation_from_stream(s),
     )

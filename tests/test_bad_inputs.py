@@ -209,3 +209,32 @@ def test_unknown_frame_rate_with_fps_request_warns(video, tmp_path, monkeypatch)
     res = split(video, tmp_path / "out", fps=6)
     assert res.every == 1 and len(res.frames) == 90
     assert "does not state its frame rate" in res.warnings[0]
+
+
+def test_cut_off_recording_warns(vids, tmp_path):
+    # index says 300 frames, but the file stops after the first ~third of its data
+    full = make_video(vids / "cutoff_src.mov", rate="30", frames=300, codec="mjpeg")
+    data = full.read_bytes()
+    moov = data.find(b"moov") - 4
+    if moov < len(data) // 2:
+        pytest.skip("index is at the start; cannot cut data without cutting the index")
+    mdat = data.find(b"mdat") - 4
+    cut = tmp_path / "cut.mov"
+    keep = mdat + (moov - mdat) // 3
+    cut.write_bytes(data[:keep] + b"\0" * (moov - keep) + data[moov:])   # data gone, index kept
+    res = split(cut, tmp_path / "out", every=1)
+    assert len(res.frames) < 300
+    assert any("index lists 300 frames" in w for w in res.warnings)
+
+
+def test_complete_file_has_no_cut_off_warning(video, tmp_path):
+    assert not split(video, tmp_path / "out", every=7).warnings
+
+
+def test_ffmpeg_errors_are_readable(tmp_path, monkeypatch):
+    import vsplit.core
+    src = make_video(tmp_path / "v.mp4", rate="30", frames=30)
+    monkeypatch.setitem(vsplit.core.FORMATS, "png", (".png", ["-c:v", "no_such_encoder"]))
+    with pytest.raises(VsplitError) as e:
+        split(src, tmp_path / "out")
+    assert "showinfo" not in str(e.value) and "no_such_encoder" in str(e.value)

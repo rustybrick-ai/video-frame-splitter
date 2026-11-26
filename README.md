@@ -21,8 +21,10 @@ the standard library.
 pip install git+https://github.com/rustybrick-ai/video-frame-splitter
 ```
 
-ffmpeg 4.2 or newer must be on `PATH`, or point to it with `VSPLIT_FFMPEG` and
-`VSPLIT_FFPROBE`. Windows builds: <https://www.gyan.dev/ffmpeg/builds/>.
+ffmpeg must be on `PATH`, or point to it with `VSPLIT_FFMPEG` and
+`VSPLIT_FFPROBE`. Use **ffmpeg 7 or newer**. vsplit also works with 4.2–6.x,
+but those versions cannot read some fragmented MP4 files. Windows builds:
+<https://www.gyan.dev/ffmpeg/builds/>.
 
 ## Use
 
@@ -80,6 +82,11 @@ vsplit stops with an error rather than guess. That covers:
 - an output folder that already holds frames from an earlier run (use
   `--overwrite`, which removes only those frames).
 
+vsplit also warns (`result.warnings`) when a file looks cut off, for example
+an interrupted recording or an incomplete copy. That shows up as the file's
+index listing far more frames, and a longer playback time, than could be
+decoded.
+
 Cover art and thumbnail streams are skipped: the largest real video stream is
 used, as video players do. Raw `.h264`/`.hevc` dumps have no timestamps, so
 their times assume a constant frame rate; vsplit warns when that happens
@@ -97,6 +104,25 @@ and ffmpeg runs with `-copyts` so it applies no start offset of its own.
 Nothing goes through floating point, and nothing is parsed from ffmpeg's
 rounded `pts_time` text. That text has only 6 significant digits before
 ffmpeg 7, which would already be 5 ms off after 20 minutes.
+
+## What real devices write
+
+The real-device tests ran on recordings from a Pixel 7, Samsung slow motion,
+iPhone 4, Dolby Vision `.MOV`, Apple spatial video, GoPro, Canon 6D, Sony and
+Panasonic AVCHD, plus edit-list, fragmented and cut-off files. The timestamps
+those files contain:
+
+| Source | Time base (ticks per second) | Frame-to-frame spacing |
+|---|---|---|
+| Android (Pixel 7, Samsung) | 90000 | varies by up to ±0.1 ms (Pixel 7: 33.42-33.53 ms) |
+| Android 4K60 portrait | 90000 | 16.06-17.24 ms |
+| Apple QuickTime files | 600 (one tick = 1.67 ms) | iPhone 4: 33.3-43.3 ms |
+| GoPro, Canon, Sony, Panasonic | 90000 / 25000 | constant |
+
+So phone video is variable-frame-rate. Each frame's own timestamp matters, and
+on Apple files no time is finer than 1/600 s. These are the times the device
+*wrote*. How far they are from the moment each frame was exposed cannot be
+read from any file; it has to be measured.
 
 ## Tests
 
@@ -128,6 +154,14 @@ The cases include:
   safety.
 
 CI runs the suite on Linux, macOS and Windows.
+
+Real-device recordings (~300 MB, downloaded once) are checked against both
+ffprobe and `tests/rawtimes.py`. That is an independent reader that parses
+the MP4 and MPEG-TS timing tables straight from the bytes, without ffmpeg:
+
+```bash
+VSPLIT_REAL_VIDEOS=~/.cache/vsplit-real pytest -m real
+```
 
 ## License
 

@@ -122,3 +122,15 @@ def test_target_fps_above_source_keeps_all(vids, tmp_path):
     res = split(video, tmp_path / "out", fps=120)
     assert res.every == 1 and len(res.frames) == 50
     verify(res, video, nominal_rate=Fraction(25))
+
+
+@pytest.mark.parametrize("fmt", ["png", "jpg", "tiff"])
+@pytest.mark.parametrize("ext", ["mp4", "mkv", "mov"])
+def test_frames_closer_than_declared_rate(fmt, ext, vids, tmp_path):
+    # The file declares 30 fps, but the first frames are only 5-30 ms apart
+    # (t = N^2/200 s). ffmpeg's default encoder clock ticks at the declared
+    # rate, so those frames land on one tick and the JPEG encoder aborts.
+    # Phones hit this too: 60 fps clips with frames 16.06 ms apart (< 1/60 s).
+    video = make_video(vids / f"closer.{ext}", rate="30", frames=60, setpts="N*N/200")
+    res = split(video, tmp_path / "out", every=1, fmt=fmt)
+    verify(res, video)          # every frame present, each with its exact time

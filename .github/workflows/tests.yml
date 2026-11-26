@@ -31,8 +31,18 @@ jobs:
       - run: pip install -e ".[test]"
       - run: ffmpeg -version
 
+      - name: Cache real-device recordings
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vsplit-real
+          key: real-videos-${{ hashFiles('tests/test_real_devices.py') }}
+
       - name: Test (Linux, including multi-hour videos)
         if: runner.os == 'Linux'
+        env:
+          # real-device recordings: downloaded and checked on one job only
+          VSPLIT_REAL_VIDEOS: ${{ matrix.python == '3.13' && '~/.cache/vsplit-real' || '' }}
         run: xvfb-run -a pytest -n auto
       - name: Test
         if: runner.os != 'Linux'

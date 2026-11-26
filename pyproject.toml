@@ -35,4 +35,5 @@ addopts = "-ra --dist loadgroup"
 markers = [
     "slow: long videos (precision over 20+ minutes)",
     "gui: needs tkinter and a display",
+    "real: real-device recordings, downloaded into $VSPLIT_REAL_VIDEOS",
 ]

@@ -198,14 +198,14 @@ def _set_rotation(src: Path, dst: Path, cw: int) -> None:
 
 
 # ------------------------------------------------------------------ oracles
-def ffprobe_times(video: Path) -> List[Optional[Fraction]]:
+def ffprobe_times(video: Path, stream: str = "v:0") -> List[Optional[Fraction]]:
     """Exact time of every decoded frame (display order), relative to the first.
 
     None where ffprobe reports no timestamp at all for a frame (happens for the
     last frame of AVI files with packed B-frames).
     """
     out = run([
-        ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+        ffprobe_path(), "-v", "error", "-select_streams", stream,
         "-show_entries", "frame=best_effort_timestamp,pts,pkt_pts,pkt_dts:stream=time_base",
         "-of", "json", media_arg(video),
     ]).stdout
