@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-frame-splitter"
+version = "1.0.0"
+description = "Split a video into frames named by their exact time in seconds (120.000.png = 2 minutes in), with rotation."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []          # only ffmpeg + ffprobe on PATH
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Video",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pytest-xdist>=3", "pillow>=9"]
+
+[project.scripts]
+vsplit = "vsplit.cli:main"
+
+[project.gui-scripts]
+vsplit-gui = "vsplit.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "slow: long videos (precision over 20+ minutes)",
+    "gui: needs tkinter and a display",
+]

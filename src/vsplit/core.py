@@ -1,0 +1,358 @@
+"""Split a video into image frames named by their exact time in seconds.
+
+How it works
+------------
+ffmpeg decodes the video and keeps every K-th decoded frame with
+``select='not(mod(n,K))'``. Kept frames are **not** retimed: each one keeps its
+original presentation timestamp (PTS). The ``showinfo`` filter reports every
+kept frame's integer PTS and the stream time base, so the time of each frame is
+computed *exactly* as ``pts * time_base`` (a rational number) — never from
+ffmpeg's rounded ``pts_time`` text, which older ffmpeg prints with only six
+significant digits (1296.295 s -> "1296.3").
+
+Time zero is the first frame of the video: ``time = (pts - pts_of_first_frame)
+* time_base``, all in exact integer/rational arithmetic. ffmpeg runs with
+``-copyts`` so it does not shift timestamps by its own (microsecond-rounded)
+start offset. A frame two minutes after the first is named ``120.000.png``.
+
+Frames are written into a hidden staging folder first and only moved into the
+output folder once the whole run has succeeded and been verified, so a failed
+or cancelled run never leaves a half-written set of frames behind.
+"""
+
+from __future__ import annotations
+
+import csv
+import math
+import os
+import re
+import shutil
+import subprocess
+import threading
+import uuid
+from collections import Counter, deque
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from .errors import Cancelled, OutputConflict, VsplitError
+from .ffmpeg_tools import (
+    _CREATIONFLAGS, ffmpeg_path, ffmpeg_version, media_arg, passthrough_args, probe,
+)
+
+FORMATS = {
+    # name: (extension, ffmpeg encoder args)
+    "png": (".png", ["-c:v", "png"]),
+    "jpg": (".jpg", ["-c:v", "mjpeg", "-q:v", "1", "-pix_fmt", "yuvj420p"]),
+    "tiff": (".tiff", ["-c:v", "tiff"]),
+}
+ROTATIONS = (0, 90, 180, 270)
+_ROTATE_VF = {0: [], 90: ["transpose=1"], 180: ["hflip", "vflip"], 270: ["transpose=2"]}
+
+MANIFEST = "frame_times.csv"
+MAX_DECIMALS = 9
+_FRAME_NAME_RE = re.compile(r"^-?\d+(?:\.\d+)?\.(?:png|jpg|tiff)$", re.I)
+_TB_RE = re.compile(r"Parsed_showinfo_\d+.*config in time_base:\s*(\d+)/(\d+)")
+_FRAME_RE = re.compile(r"Parsed_showinfo_\d+.*\bn:\s*(\d+)\s+pts:\s*(\S+)\s+pts_time:\s*(\S+)")
+
+ProgressFn = Callable[[int, Optional[int]], None]
+LogFn = Callable[[str], None]
+
+
+def format_seconds(t: Fraction, decimals: int) -> str:
+    """Exact decimal text of ``t`` seconds, rounded to the nearest ``decimals`` place.
+
+    Works on the exact rational value (no float error). Exact ties round away
+    from zero (0.0125 -> '0.013'), the way people round by hand.
+
+    >>> format_seconds(Fraction(120), 3)
+    '120.000'
+    >>> format_seconds(Fraction(1001, 30000), 6)
+    '0.033367'
+    >>> format_seconds(Fraction(1, 80), 3)
+    '0.013'
+    """
+    decimals = int(decimals)
+    t = Fraction(t)
+    scaled = math.floor(abs(t) * 10 ** decimals + Fraction(1, 2))
+    sign = "-" if t < 0 and scaled else ""
+    whole, frac = divmod(scaled, 10 ** decimals)
+    return f"{sign}{whole}.{frac:0{decimals}d}" if decimals else f"{sign}{whole}"
+
+
+def decimation_factor(source_fps: Fraction, target_fps: float) -> int:
+    """K such that keeping every K-th frame gives the rate closest to ``target_fps``.
+
+    Rounds half up (60 fps -> 24 fps gives K=3, i.e. 20 fps, not K=2 / 30 fps).
+    """
+    if source_fps <= 0 or target_fps <= 0:
+        return 1
+    return max(1, int(Fraction(source_fps) / Fraction(target_fps) + Fraction(1, 2)))
+
+
+@dataclass(frozen=True)
+class Frame:
+    path: Path
+    time: Fraction          # exact seconds since the first frame
+    pts: int                # raw presentation timestamp, in time_base units
+    source_index: int       # 0-based index among all decoded frames
+
+
+@dataclass
+class SplitResult:
+    out_dir: Path
+    manifest: Path
+    frames: List[Frame]     # sorted by time
+    every: int              # kept every K-th frame
+    source_fps: Fraction
+    decimals: int
+    time_base: Fraction
+    ffmpeg_version: str
+
+    @property
+    def effective_fps(self) -> float:
+        return float(self.source_fps / self.every) if self.source_fps else 0.0
+
+
+def default_out_dir(video: Path) -> Path:
+    video = Path(video)
+    return video.with_name(f"{video.stem}_frames")
+
+
+def find_previous_output(out_dir: Path) -> List[Path]:
+    """Files in ``out_dir`` that an earlier vsplit run created (frames + manifest)."""
+    out_dir = Path(out_dir)
+    if not out_dir.is_dir():
+        return []
+    found = []
+    for p in out_dir.iterdir():
+        if p.is_file() and (p.name == MANIFEST or _FRAME_NAME_RE.match(p.name)):
+            found.append(p)
+    return sorted(found)
+
+
+def _validate(fps, every, rotate, fmt, decimals) -> None:
+    if fps is not None and every is not None:
+        raise VsplitError("Give either fps or every, not both.")
+    if fps is not None and not (float(fps) > 0):
+        raise VsplitError(f"fps must be greater than 0 (got {fps}).")
+    if every is not None and (int(every) != every or every < 1):
+        raise VsplitError(f"every must be a whole number >= 1 (got {every}).")
+    if rotate not in ROTATIONS:
+        raise VsplitError(f"rotate must be one of {ROTATIONS} (got {rotate}).")
+    if fmt not in FORMATS:
+        raise VsplitError(f"format must be one of {sorted(FORMATS)} (got {fmt!r}).")
+    if int(decimals) != decimals or not 0 <= decimals <= MAX_DECIMALS:
+        raise VsplitError(f"decimals must be 0..{MAX_DECIMALS} (got {decimals}).")
+
+
+def split(
+    video,
+    out_dir=None,
+    *,
+    fps: Optional[float] = None,
+    every: Optional[int] = None,
+    rotate: int = 0,
+    fmt: str = "png",
+    decimals: int = 3,
+    overwrite: bool = False,
+    autorotate: bool = True,
+    progress: Optional[ProgressFn] = None,
+    cancel: Optional[threading.Event] = None,
+    log: Optional[LogFn] = None,
+) -> SplitResult:
+    """Split ``video`` into frames in ``out_dir`` (default ``<video>_frames``).
+
+    * ``fps``: keep every K-th frame, K chosen so the rate is closest to ``fps``.
+    * ``every``: keep every ``every``-th frame. With neither, keep all frames.
+    * ``rotate``: extra clockwise rotation (0/90/180/270), applied after
+      ffmpeg's automatic rotation from the file's metadata (``autorotate``).
+    * ``decimals``: decimal places of seconds in file names (3 -> ``120.000.png``).
+      Exact times are always written to ``frame_times.csv``.
+    * ``overwrite``: replace frames from an earlier run in ``out_dir``. Without
+      it, such leftovers raise :class:`OutputConflict`. Other files are never
+      touched.
+    """
+    say = log or (lambda _m: None)
+    _validate(fps, every, rotate, fmt, decimals)
+    video = Path(video)
+    info = probe(video)
+    out_dir = Path(out_dir) if out_dir is not None else default_out_dir(video)
+    if out_dir.exists() and not out_dir.is_dir():
+        raise VsplitError(f"Output path exists and is not a folder: {out_dir}")
+
+    previous = find_previous_output(out_dir)
+    if previous and not overwrite:
+        raise OutputConflict(
+            f"{out_dir} already contains {len(previous)} file(s) from an earlier run. "
+            "Choose another folder or allow overwriting.",
+            previous,
+        )
+
+    if every is not None:
+        K = int(every)
+    elif fps is not None:
+        K = decimation_factor(info.fps, float(fps))
+    else:
+        K = 1
+    ext, enc_args = FORMATS[fmt]
+
+    vf = []
+    if K > 1:
+        vf.append(f"select='not(mod(n\\,{K}))'")
+    vf += _ROTATE_VF[rotate]
+    vf.append("showinfo")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    staging = out_dir / f".vsplit-staging-{uuid.uuid4().hex[:12]}"
+    staging.mkdir()
+    # image2 treats '%' as a pattern character; a literal '%' must be '%%'.
+    pattern = media_arg(staging).replace("%", "%%") + os.sep + "%09d" + ext
+    cmd = [
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "info",
+        *([] if autorotate else ["-noautorotate"]),
+        "-copyts",
+        "-i", media_arg(video),
+        "-map", "0:v:0", "-an", "-sn", "-dn",
+        "-vf", ",".join(vf),
+        *passthrough_args(),
+        *enc_args,
+        "-f", "image2", pattern,
+    ]
+    total = None
+    if info.nb_frames:
+        total = -(-info.nb_frames // K)
+    elif info.duration and info.fps:
+        total = max(1, int(info.duration * float(info.fps) / K + 0.5))
+    say(f"source: {info.width}x{info.height} {info.codec} {float(info.fps):.4f} fps; "
+        f"keeping every {K} frame(s); rotate={rotate}; format={fmt}")
+
+    try:
+        times, time_base = _run_ffmpeg(cmd, progress, total, cancel)
+        written = sorted(staging.iterdir())
+        if not written:
+            raise VsplitError("No frames were decoded from the video.")
+        if len(written) != len(times):
+            raise VsplitError(
+                f"ffmpeg wrote {len(written)} images but reported {len(times)} frames; "
+                "refusing to guess which time belongs to which image."
+            )
+
+        # Image i on disk is the i-th frame showinfo reported. Frame n=0 is
+        # always kept, so times[0] is the first frame of the video.
+        pts0 = times[0][1]
+        frames = []
+        for n, pts in times:
+            t = (pts - pts0) * time_base
+            frames.append(Frame(out_dir / (format_seconds(t, decimals) + ext), t, pts, n * K))
+
+        if len({f.time for f in frames}) != len(frames):
+            raise VsplitError("The video has several frames with the same timestamp, "
+                              "so they cannot be named by time.")
+        clashes = [name for name, c in Counter(f.path.name for f in frames).items() if c > 1]
+        if clashes:
+            raise VsplitError(f"{len(clashes)} file name(s) collide at {decimals} decimals "
+                              f"(e.g. {clashes[0]}). Use more decimals.")
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("Cancelled.")
+
+        for p in previous:          # only non-empty when overwrite=True
+            p.unlink()
+        for img, frame in zip(written, frames):
+            os.replace(img, frame.path)
+        frames.sort(key=lambda f: f.time)
+        manifest = out_dir / MANIFEST
+        _write_manifest(manifest, frames, time_base)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    say(f"wrote {len(frames)} frames to {out_dir}")
+    return SplitResult(
+        out_dir=out_dir, manifest=manifest, frames=frames, every=K, source_fps=info.fps,
+        decimals=decimals, time_base=time_base, ffmpeg_version=ffmpeg_version(),
+    )
+
+
+def _write_manifest(path: Path, frames: List[Frame], time_base: Fraction) -> None:
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["file", "time_s", "pts", "time_base", "source_frame"])
+        for fr in frames:
+            w.writerow([fr.path.name, format_seconds(fr.time, 9), fr.pts,
+                        f"{time_base.numerator}/{time_base.denominator}", fr.source_index])
+
+
+def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int]], Fraction]:
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", creationflags=_CREATIONFLAGS,
+    )
+    stop_watch = threading.Event()
+    if cancel is not None:
+        def watch() -> None:
+            while not stop_watch.wait(0.1):
+                if cancel.is_set():
+                    proc.kill()
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+
+    tail: deque = deque(maxlen=40)       # last stderr lines, for error messages
+    times: List[Tuple[int, int]] = []    # (n, pts) per kept frame
+    time_base: Optional[Fraction] = None
+    try:
+        for line in proc.stderr:  # type: ignore[union-attr]
+            tail.append(line)
+            if time_base is None:
+                m = _TB_RE.search(line)
+                if m and int(m.group(2)):
+                    time_base = Fraction(int(m.group(1)), int(m.group(2)))
+                    continue
+            m = _FRAME_RE.search(line)
+            if m:
+                if time_base is None or not re.fullmatch(r"-?\d+", m.group(2)):
+                    proc.kill()
+                    raise VsplitError(
+                        "A frame has no usable timestamp (NOPTS or unknown time base); "
+                        "cannot name frames by time."
+                    )
+                times.append((int(m.group(1)), int(m.group(2))))
+                if progress:
+                    progress(len(times), total)
+        proc.wait()
+    finally:
+        stop_watch.set()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    if cancel is not None and cancel.is_set():
+        raise Cancelled("Cancelled.")
+    if proc.returncode != 0:
+        raise VsplitError(f"ffmpeg failed (exit {proc.returncode}):\n{''.join(tail).strip()}")
+    return times, time_base or Fraction(1)
+
+
+def preview(video, *, rotate: int = 0, autorotate: bool = True,
+            at: Optional[float] = None) -> bytes:
+    """PNG bytes of one frame with ``rotate`` applied (for a rotation preview).
+
+    ``at`` defaults to 5 s, or the middle of the video if it is shorter.
+    Falls back to the first frame if seeking yields nothing.
+    """
+    if rotate not in ROTATIONS:
+        raise VsplitError(f"rotate must be one of {ROTATIONS} (got {rotate}).")
+    info = probe(Path(video))
+    if at is None:
+        at = 5.0 if not info.duration or info.duration > 10 else info.duration / 2
+    for t in (at, 0.0):
+        cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "error",
+               *([] if autorotate else ["-noautorotate"]),
+               "-ss", f"{t:.3f}", "-i", media_arg(Path(video)), "-map", "0:v:0",
+               "-frames:v", "1"]
+        if _ROTATE_VF[rotate]:
+            cmd += ["-vf", ",".join(_ROTATE_VF[rotate])]
+        cmd += ["-c:v", "png", "-f", "image2pipe", "-"]
+        proc = subprocess.run(cmd, capture_output=True, creationflags=_CREATIONFLAGS)
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    raise VsplitError(f"Could not decode a preview frame from {Path(video).name}.")

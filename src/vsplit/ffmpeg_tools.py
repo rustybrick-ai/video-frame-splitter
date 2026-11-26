@@ -1,0 +1,177 @@
+"""Locate ffmpeg/ffprobe and probe videos."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
+from pathlib import Path
+from typing import Optional
+
+from .errors import FFmpegNotFound, VsplitError
+
+# Hide console windows for child processes on Windows (GUI use).
+_CREATIONFLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+
+def _find(tool: str) -> str:
+    env = os.environ.get(f"VSPLIT_{tool.upper()}", "").strip()
+    if env:
+        if not Path(env).is_file():
+            raise FFmpegNotFound(f"VSPLIT_{tool.upper()} points to a missing file: {env}")
+        return env
+    found = shutil.which(tool)
+    if found:
+        return found
+    raise FFmpegNotFound(
+        f"{tool} not found. Install ffmpeg (https://ffmpeg.org/download.html) and put it "
+        f"on your PATH, or set VSPLIT_{tool.upper()} to the full path of {tool}."
+    )
+
+
+def ffmpeg_path() -> str:
+    return _find("ffmpeg")
+
+
+def ffprobe_path() -> str:
+    return _find("ffprobe")
+
+
+def run_tool(cmd: list, **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=_CREATIONFLAGS, **kw,
+    )
+
+
+@lru_cache(maxsize=None)
+def _version_of(exe: str) -> str:
+    out = run_tool([exe, "-hide_banner", "-version"]).stdout
+    first = out.splitlines()[0] if out else ""
+    m = re.match(r"ffmpeg version (\S+)", first)
+    return m.group(1) if m else "unknown"
+
+
+def ffmpeg_version() -> str:
+    return _version_of(ffmpeg_path())
+
+
+def ffmpeg_major_minor() -> Optional[tuple]:
+    """(major, minor) of ffmpeg, or None for git/unknown builds (treated as new)."""
+    m = re.match(r"n?(\d+)\.(\d+)", ffmpeg_version())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def passthrough_args() -> list:
+    """Arguments that make ffmpeg output every frame unchanged (no dup/drop).
+
+    ``-fps_mode`` replaced ``-vsync`` in ffmpeg 5.1; older builds only know
+    ``-vsync``.
+    """
+    mm = ffmpeg_major_minor()
+    if mm is not None and mm < (5, 1):
+        return ["-vsync", "passthrough"]
+    return ["-fps_mode", "passthrough"]
+
+
+def media_arg(path: Path) -> str:
+    """Path as an ffmpeg URL that is never mistaken for an option or protocol.
+
+    A name like ``clip:1.mp4`` or ``-x.mp4`` would otherwise be parsed as a
+    protocol / option. ``file:`` forces the file protocol. Windows drive paths
+    (``C:\\...``) are already recognised by ffmpeg, and absolute paths never
+    start with ``-``.
+    """
+    p = str(Path(path).resolve())
+    if sys.platform == "win32":
+        return p
+    return "file:" + p
+
+
+def _frac(s: Optional[str]) -> Fraction:
+    try:
+        f = Fraction(s or "0")
+    except (ValueError, ZeroDivisionError):
+        return Fraction(0)
+    return f if f > 0 else Fraction(0)
+
+
+@dataclass(frozen=True)
+class VideoInfo:
+    width: int
+    height: int
+    codec: str
+    avg_fps: Fraction        # 0 if unknown
+    r_fps: Fraction          # 0 if unknown
+    nb_frames: Optional[int]
+    duration: Optional[float]
+    rotation: int            # display rotation ffmpeg auto-applies (clockwise, 0/90/180/270)
+
+    @property
+    def fps(self) -> Fraction:
+        """Best available frame-rate estimate (average, else nominal)."""
+        return self.avg_fps or self.r_fps
+
+
+def _rotation_from_stream(stream: dict) -> int:
+    rot: Optional[float] = None
+    for sd in stream.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = float(sd["rotation"])
+            break
+    if rot is None:
+        tag = (stream.get("tags") or {}).get("rotate")
+        if tag is not None:
+            try:
+                # The legacy ``rotate`` tag is clockwise; display-matrix
+                # ``rotation`` is counter-clockwise.
+                rot = -float(tag)
+            except ValueError:
+                rot = None
+    if rot is None:
+        return 0
+    # Counter-clockwise display rotation -> clockwise rotation ffmpeg applies.
+    return int(round(-rot)) % 360
+
+
+def probe(video: Path) -> VideoInfo:
+    video = Path(video)
+    if not video.is_file():
+        raise VsplitError(f"Video not found: {video}")
+    proc = run_tool([
+        ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+        "-show_streams", "-show_format", "-of", "json", media_arg(video),
+    ])
+    if proc.returncode != 0:
+        msg = proc.stderr.strip().splitlines()[-1:] or ["unknown error"]
+        raise VsplitError(f"Cannot read {video.name}: {msg[0]}")
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        data = {}
+    streams = data.get("streams") or []
+    if not streams:
+        raise VsplitError(f"{video.name} has no video stream.")
+    s = streams[0]
+    nb = s.get("nb_frames")
+    dur = s.get("duration") or (data.get("format") or {}).get("duration")
+    try:
+        duration = float(dur) if dur not in (None, "N/A") else None
+    except ValueError:
+        duration = None
+    return VideoInfo(
+        width=int(s.get("width") or 0),
+        height=int(s.get("height") or 0),
+        codec=str(s.get("codec_name") or "?"),
+        avg_fps=_frac(s.get("avg_frame_rate")),
+        r_fps=_frac(s.get("r_frame_rate")),
+        nb_frames=int(nb) if nb and str(nb).isdigit() and int(nb) > 0 else None,
+        duration=duration,
+        rotation=_rotation_from_stream(s),
+    )
