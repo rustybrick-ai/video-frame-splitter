@@ -55,6 +55,7 @@ MAX_DECIMALS = 9
 _FRAME_NAME_RE = re.compile(r"^-?\d+(?:\.\d+)?\.(?:png|jpg|tiff)$", re.I)
 _TB_RE = re.compile(r"Parsed_showinfo_\d+.*config in time_base:\s*(\d+)/(\d+)")
 _FRAME_RE = re.compile(r"Parsed_showinfo_\d+.*\bn:\s*(\d+)\s+pts:\s*(\S+)\s+pts_time:\s*(\S+)")
+_SIZE_RE = re.compile(r"\bs:(\d+x\d+)")
 
 ProgressFn = Callable[[int, Optional[int]], None]
 LogFn = Callable[[str], None]
@@ -109,6 +110,7 @@ class SplitResult:
     decimals: int
     time_base: Fraction
     ffmpeg_version: str
+    warnings: List[str]     # things the caller should know, e.g. estimated timestamps
 
     @property
     def effective_fps(self) -> float:
@@ -214,7 +216,7 @@ def split(
         *([] if autorotate else ["-noautorotate"]),
         "-copyts",
         "-i", media_arg(video),
-        "-map", "0:v:0", "-an", "-sn", "-dn",
+        "-map", f"0:{info.index}", "-an", "-sn", "-dn",
         "-vf", ",".join(vf),
         *passthrough_args(),
         *enc_args,
@@ -239,21 +241,36 @@ def split(
                 "refusing to guess which time belongs to which image."
             )
 
+        # If the stream's format changes mid-video, ffmpeg rebuilds its filters:
+        # the frame counter (and so the every-K selection) restarts, and the
+        # image encoder stretches later frames to the first frame's size.
+        # Either way the output would be wrong, so refuse.
+        for i, (n, _pts, size) in enumerate(times):
+            if size != times[0][2]:
+                raise VsplitError(
+                    f"The video changes size at source frame {i * K} ({times[0][2]} -> {size}). "
+                    "Later frames would be stretched; split the file at that point first.")
+            if n != i:
+                raise VsplitError(
+                    f"The video's format changes at source frame {i * K}, which restarts "
+                    "ffmpeg's frame count; split the file at that point first.")
+
         # Image i on disk is the i-th frame showinfo reported. Frame n=0 is
         # always kept, so times[0] is the first frame of the video.
         pts0 = times[0][1]
         frames = []
-        for n, pts in times:
+        for n, pts, _size in times:
             t = (pts - pts0) * time_base
             frames.append(Frame(out_dir / (format_seconds(t, decimals) + ext), t, pts, n * K))
 
-        if len({f.time for f in frames}) != len(frames):
-            raise VsplitError("The video has several frames with the same timestamp, "
-                              "so they cannot be named by time.")
+        _check_timeline(frames)
         clashes = [name for name, c in Counter(f.path.name for f in frames).items() if c > 1]
         if clashes:
+            need = next((d for d in range(decimals + 1, MAX_DECIMALS + 1)
+                         if len({format_seconds(f.time, d) for f in frames}) == len(frames)),
+                        None)
             raise VsplitError(f"{len(clashes)} file name(s) collide at {decimals} decimals "
-                              f"(e.g. {clashes[0]}). Use more decimals.")
+                              f"(e.g. {clashes[0]}). Use {need} or more decimals.")
         if cancel is not None and cancel.is_set():
             raise Cancelled("Cancelled.")
 
@@ -267,11 +284,42 @@ def split(
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
+    warnings = []
+    if fps is not None and not info.fps:
+        warnings.append("The video does not state its frame rate, so every frame was kept "
+                        "instead of the requested fps; use every=K to choose.")
+    if not info.has_real_timestamps:
+        warnings.append(
+            f"{video.name} is a raw '{info.container}' stream with no timestamps of its own; "
+            f"frame times assume a constant {float(info.fps):g} fps.")
+    for w in warnings:
+        say(f"warning: {w}")
     say(f"wrote {len(frames)} frames to {out_dir}")
     return SplitResult(
         out_dir=out_dir, manifest=manifest, frames=frames, every=K, source_fps=info.fps,
         decimals=decimals, time_base=time_base, ffmpeg_version=ffmpeg_version(),
+        warnings=warnings,
     )
+
+
+def _check_timeline(frames: List[Frame]) -> None:
+    """Refuse a timeline that does not move strictly forward.
+
+    Frames arrive in display order, so each must be later than the one before.
+    A repeat or a step back means the timestamps cannot identify frames, e.g.
+    several recordings joined into one file.
+    """
+    for i in range(1, len(frames)):
+        a, b = frames[i - 1], frames[i]
+        if b.time == a.time:
+            raise VsplitError(
+                f"Source frames {a.source_index} and {b.source_index} have the same "
+                f"timestamp ({format_seconds(a.time, 6)} s), so they cannot be named by time.")
+        if b.time < a.time:
+            raise VsplitError(
+                f"Timestamps jump backwards at source frame {b.source_index} "
+                f"({format_seconds(a.time, 6)} s -> {format_seconds(b.time, 6)} s). "
+                "The file looks like several recordings joined together; split it first.")
 
 
 def _write_manifest(path: Path, frames: List[Frame], time_base: Fraction) -> None:
@@ -283,7 +331,7 @@ def _write_manifest(path: Path, frames: List[Frame], time_base: Fraction) -> Non
                         f"{time_base.numerator}/{time_base.denominator}", fr.source_index])
 
 
-def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int]], Fraction]:
+def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int, str]], Fraction]:
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", creationflags=_CREATIONFLAGS,
@@ -298,7 +346,7 @@ def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int]], Fr
         threading.Thread(target=watch, daemon=True).start()
 
     tail: deque = deque(maxlen=40)       # last stderr lines, for error messages
-    times: List[Tuple[int, int]] = []    # (n, pts) per kept frame
+    times: List[Tuple[int, int, str]] = []   # (n, pts, "WxH") per kept frame
     time_base: Optional[Fraction] = None
     try:
         for line in proc.stderr:  # type: ignore[union-attr]
@@ -316,7 +364,8 @@ def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int]], Fr
                         "A frame has no usable timestamp (NOPTS or unknown time base); "
                         "cannot name frames by time."
                     )
-                times.append((int(m.group(1)), int(m.group(2))))
+                size = _SIZE_RE.search(line)
+                times.append((int(m.group(1)), int(m.group(2)), size.group(1) if size else ""))
                 if progress:
                     progress(len(times), total)
         proc.wait()
@@ -347,7 +396,7 @@ def preview(video, *, rotate: int = 0, autorotate: bool = True,
     for t in (at, 0.0):
         cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "error",
                *([] if autorotate else ["-noautorotate"]),
-               "-ss", f"{t:.3f}", "-i", media_arg(Path(video)), "-map", "0:v:0",
+               "-ss", f"{t:.3f}", "-i", media_arg(Path(video)), "-map", f"0:{info.index}",
                "-frames:v", "1"]
         if _ROTATE_VF[rotate]:
             cmd += ["-vf", ",".join(_ROTATE_VF[rotate])]

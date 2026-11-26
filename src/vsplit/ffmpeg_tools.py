@@ -102,8 +102,16 @@ def _frac(s: Optional[str]) -> Fraction:
     return f if f > 0 else Fraction(0)
 
 
+# Containers that are bare codec streams: they carry no timestamps, so ffmpeg
+# invents them from the nominal frame rate.
+RAW_STREAM_FORMATS = {"h264", "hevc", "m4v", "mpegvideo", "mjpeg", "rawvideo", "obu",
+                      "vc1", "cavsvideo", "dirac", "ivf"}
+
+
 @dataclass(frozen=True)
 class VideoInfo:
+    index: int               # stream index in the file (what ffmpeg -map 0:<index> uses)
+    container: str           # ffprobe format name, e.g. "mov,mp4,m4a,3gp,3g2,mj2"
     width: int
     height: int
     codec: str
@@ -112,6 +120,12 @@ class VideoInfo:
     nb_frames: Optional[int]
     duration: Optional[float]
     rotation: int            # display rotation ffmpeg auto-applies (clockwise, 0/90/180/270)
+
+    @property
+    def has_real_timestamps(self) -> bool:
+        # image pipes (jpeg_pipe, png_pipe, ...) and image2 sequences have none either
+        c = self.container
+        return not (c in RAW_STREAM_FORMATS or c.endswith("_pipe") or c == "image2")
 
     @property
     def fps(self) -> Fraction:
@@ -145,20 +159,25 @@ def probe(video: Path) -> VideoInfo:
     if not video.is_file():
         raise VsplitError(f"Video not found: {video}")
     proc = run_tool([
-        ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+        ffprobe_path(), "-v", "error", "-select_streams", "v",
         "-show_streams", "-show_format", "-of", "json", media_arg(video),
     ])
     if proc.returncode != 0:
-        msg = proc.stderr.strip().splitlines()[-1:] or ["unknown error"]
-        raise VsplitError(f"Cannot read {video.name}: {msg[0]}")
+        msg = (proc.stderr.strip().splitlines() or ["unknown error"])[-1]
+        msg = msg.replace(media_arg(video) + ": ", "")
+        raise VsplitError(f"Cannot read {video.name}: {msg}")
     try:
         data = json.loads(proc.stdout or "{}")
     except ValueError:
         data = {}
-    streams = data.get("streams") or []
+    # Skip cover art / thumbnails; of the real video streams take the largest,
+    # the same choice ffmpeg and video players make.
+    streams = [s for s in data.get("streams") or []
+               if not (s.get("disposition") or {}).get("attached_pic")]
     if not streams:
         raise VsplitError(f"{video.name} has no video stream.")
-    s = streams[0]
+    s = max(streams, key=lambda s: (int(s.get("width") or 0) * int(s.get("height") or 0),
+                                    -int(s["index"])))
     nb = s.get("nb_frames")
     dur = s.get("duration") or (data.get("format") or {}).get("duration")
     try:
@@ -166,6 +185,8 @@ def probe(video: Path) -> VideoInfo:
     except ValueError:
         duration = None
     return VideoInfo(
+        index=int(s["index"]),
+        container=str((data.get("format") or {}).get("format_name") or "?"),
         width=int(s.get("width") or 0),
         height=int(s.get("height") or 0),
         codec=str(s.get("codec_name") or "?"),

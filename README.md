@@ -69,12 +69,25 @@ for frame in result.frames:
   phones do. Use `--no-autorotate` to skip that. `--rotate` is then added on
   top, clockwise.
 
-vsplit stops with an error rather than guess. That happens if two frames would
-get the same name (use more decimals), if the video has duplicate or missing
-timestamps, or if the output folder already holds frames from an earlier run
-(use `--overwrite`, which removes only those frames). Frames are written to a
-hidden staging folder and moved into place only after the whole run succeeds,
-so a failed or cancelled run leaves the output folder as it was.
+vsplit stops with an error rather than guess. That covers:
+
+- two frames that would get the same name (the error says how many decimals
+  are needed);
+- duplicate timestamps, or timestamps that jump backwards (for example
+  several recordings joined with `cat`);
+- a video whose size or pixel format changes partway through (ffmpeg would
+  stretch or misnumber the later frames);
+- an output folder that already holds frames from an earlier run (use
+  `--overwrite`, which removes only those frames).
+
+Cover art and thumbnail streams are skipped: the largest real video stream is
+used, as video players do. Raw `.h264`/`.hevc` dumps have no timestamps, so
+their times assume a constant frame rate; vsplit warns when that happens
+(`result.warnings`). Run one vsplit at a time per output folder.
+
+Frames are written to a hidden staging folder and moved into place only after
+the whole run succeeds, so a failed or cancelled run leaves the output folder
+as it was.
 
 ## Precision
 

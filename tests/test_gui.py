@@ -27,6 +27,9 @@ class FakeDialogs:
     def showerror(self, title, msg):
         self.errors.append(msg)
 
+    def showwarning(self, title, msg):
+        self.errors.append(msg)
+
     def askyesno(self, title, msg):
         self.questions.append(msg)
         return self.answer

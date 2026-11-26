@@ -87,11 +87,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (VsplitError, Cancelled) as e:
         print(f"\nvsplit: error: {e}", file=sys.stderr)
         return 1
+    except OSError as e:            # e.g. output folder not writable, disk full
+        print(f"\nvsplit: error: {e.strerror or e}: {e.filename or ''}", file=sys.stderr)
+        return 1
     if last[0] >= 0:
         print(file=sys.stderr)
 
     if args.json:
         print(json.dumps({
+            "warnings": res.warnings,
             "out_dir": str(res.out_dir),
             "manifest": str(res.manifest),
             "frames": len(res.frames),

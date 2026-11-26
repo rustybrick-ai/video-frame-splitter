@@ -236,6 +236,8 @@ class App:
                     self.var_status.set(
                         f"Done: {len(res.frames)} frames ({res.frames[0].path.name} … "
                         f"{res.frames[-1].path.name}) in {res.out_dir}")
+                    if res.warnings:
+                        self.ask.showwarning("Check the result", "\n\n".join(res.warnings))
                 elif kind == "error":
                     self._finish()
                     _k, err, opts = ev
