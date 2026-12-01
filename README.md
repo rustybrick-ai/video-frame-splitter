@@ -92,6 +92,26 @@ used, as video players do. Raw `.h264`/`.hevc` dumps have no timestamps, so
 their times assume a constant frame rate; vsplit warns when that happens
 (`result.warnings`). Run one vsplit at a time per output folder.
 
+### MPEG transport streams (.ts, .mts, .m2ts)
+
+Broadcast, camcorder (AVCHD) and Blu-ray files work like any other: each
+frame's time is the 90 kHz PTS stored in the file, including across the
+33-bit clock wrap (every 26.5 hours of clock). Three things are specific to
+these files:
+
+- **Zeros or junk before the stream** (some recorders and recovered files)
+  hide it from ffmpeg's format detection. vsplit then opens files named
+  `.ts`/`.mts`/`.m2ts`/`.m2t`/`.tp`/`.trp` as transport streams anyway.
+- **Frames without a timestamp.** The standard lets a frame go without one;
+  ffmpeg then estimates it. vsplit counts these and warns, because an
+  estimated name can be wrong (on ffmpeg 4 it often is). If the estimates
+  overlap, vsplit refuses the file. The same applies to MPEG program streams
+  (`.mpg`, `.vob`), where most frames carry no timestamp.
+- **Lost or damaged packets** (dropped signal, bad transfer). Every name is
+  still a time the file stores, but the decoder may fill the gap with a
+  smeared or older picture. vsplit warns when ffmpeg flags damaged packets
+  (ffmpeg 7 or newer).
+
 Frames are written to a hidden staging folder and moved into place only after
 the whole run succeeds, so a failed or cancelled run leaves the output folder
 as it was.
@@ -147,6 +167,12 @@ The cases include:
 - **Codecs:** H.264 (with and without B-frames), HEVC 8/10-bit, MPEG-4, VP8,
   VP9, AV1, MJPEG, ProRes and FFV1.
 - **Containers:** MP4, MOV, MKV, WebM, MPEG-TS, M2TS, AVI and FLV.
+- **MPEG-TS specifics:** MPEG-2 (progressive and interlaced), interlaced
+  H.264, HEVC, Blu-ray M2TS, constant-bitrate padding, several programs, the
+  33-bit clock wrapping mid-file with B-frames, and files picked up mid-stream,
+  cut mid-packet, padded with zeros or junk, missing timestamps, losing
+  0.1-5 % of packets, or repeating packets. Damaged files are made by editing
+  the transport packets directly.
 - **Timing edge cases:** variable frame rate, audio that starts before the
   video, and recordings up to 3 hours long.
 - **Rotation:** every stored/requested combination.

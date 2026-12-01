@@ -38,7 +38,7 @@ from typing import Callable, List, Optional, Tuple
 
 from .errors import Cancelled, OutputConflict, VsplitError
 from .ffmpeg_tools import (
-    _CREATIONFLAGS, encoder_clock_args, ffmpeg_path, ffmpeg_version, media_arg,
+    _CREATIONFLAGS, count_packets, encoder_clock_args, ffmpeg_path, ffmpeg_version, media_arg,
     passthrough_args, probe,
 )
 
@@ -216,7 +216,7 @@ def split(
         ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "info",
         *([] if autorotate else ["-noautorotate"]),
         "-copyts",
-        "-i", media_arg(video),
+        *info.input_args, "-i", media_arg(video),
         "-map", f"0:{info.index}", "-an", "-sn", "-dn",
         "-vf", ",".join(vf),
         *passthrough_args(),
@@ -229,6 +229,10 @@ def split(
         total = -(-info.nb_frames // K)
     elif info.duration and info.fps:
         total = max(1, int(info.duration * float(info.fps) / K + 0.5))
+    # MPEG transport/program streams may leave frames without a timestamp
+    # (ffmpeg then estimates one) and flag packets lost in transmission.
+    packets, no_pts, corrupt = (count_packets(video, info) if info.container in ("mpegts", "mpeg")
+                                else (0, 0, 0))
     say(f"source: {info.width}x{info.height} {info.codec} {float(info.fps):.4f} fps; "
         f"keeping every {K} frame(s); rotate={rotate}; format={fmt}")
 
@@ -265,7 +269,14 @@ def split(
             t = (pts - pts0) * time_base
             frames.append(Frame(out_dir / (format_seconds(t, decimals) + ext), t, pts, n * K))
 
-        _check_timeline(frames)
+        if no_pts:
+            cause = (f"{no_pts} of {packets} frames in the file carry no timestamp and "
+                     "ffmpeg's estimates for them do not fit.")
+        elif corrupt:
+            cause = f"The file is damaged ({corrupt} video packets are broken or repeated)."
+        else:
+            cause = "The file looks like several recordings joined together; split it first."
+        _check_timeline(frames, cause)
         clashes = [name for name, c in Counter(f.path.name for f in frames).items() if c > 1]
         if clashes:
             need = next((d for d in range(decimals + 1, MAX_DECIMALS + 1)
@@ -307,6 +318,15 @@ def split(
         warnings.append(
             f"{video.name} is a raw '{info.container}' stream with no timestamps of its own; "
             f"frame times assume a constant {float(info.fps):g} fps.")
+    if no_pts:
+        warnings.append(
+            f"{no_pts} of {packets} frames in {video.name} carry no timestamp of their own; "
+            "ffmpeg estimated their times, so their names can be wrong.")
+    if corrupt:
+        warnings.append(
+            f"{corrupt} video packets in {video.name} are damaged (data lost in recording or "
+            "transfer). Names are still the times stored in the file, but images near the "
+            "damage can show a smeared or wrong picture.")
     for w in warnings:
         say(f"warning: {w}")
     say(f"wrote {len(frames)} frames to {out_dir}")
@@ -317,24 +337,25 @@ def split(
     )
 
 
-def _check_timeline(frames: List[Frame]) -> None:
+def _check_timeline(frames: List[Frame], cause: str) -> None:
     """Refuse a timeline that does not move strictly forward.
 
     Frames arrive in display order, so each must be later than the one before.
     A repeat or a step back means the timestamps cannot identify frames, e.g.
-    several recordings joined into one file.
+    several recordings joined into one file. ``cause`` is the likely reason,
+    added to the error.
     """
     for i in range(1, len(frames)):
         a, b = frames[i - 1], frames[i]
         if b.time == a.time:
             raise VsplitError(
                 f"Source frames {a.source_index} and {b.source_index} have the same "
-                f"timestamp ({format_seconds(a.time, 6)} s), so they cannot be named by time.")
+                f"timestamp ({format_seconds(a.time, 6)} s), so they cannot be named by time. "
+                + cause)
         if b.time < a.time:
             raise VsplitError(
                 f"Timestamps jump backwards at source frame {b.source_index} "
-                f"({format_seconds(a.time, 6)} s -> {format_seconds(b.time, 6)} s). "
-                "The file looks like several recordings joined together; split it first.")
+                f"({format_seconds(a.time, 6)} s -> {format_seconds(b.time, 6)} s). " + cause)
 
 
 def _write_manifest(path: Path, frames: List[Frame], time_base: Fraction) -> None:
@@ -412,8 +433,8 @@ def preview(video, *, rotate: int = 0, autorotate: bool = True,
     for t in (at, 0.0):
         cmd = [ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "error",
                *([] if autorotate else ["-noautorotate"]),
-               "-ss", f"{t:.3f}", "-i", media_arg(Path(video)), "-map", f"0:{info.index}",
-               "-frames:v", "1"]
+               "-ss", f"{t:.3f}", *info.input_args, "-i", media_arg(Path(video)),
+               "-map", f"0:{info.index}", "-frames:v", "1"]
         if _ROTATE_VF[rotate]:
             cmd += ["-vf", ",".join(_ROTATE_VF[rotate])]
         cmd += ["-c:v", "png", "-f", "image2pipe", "-"]

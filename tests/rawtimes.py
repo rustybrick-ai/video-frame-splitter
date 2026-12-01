@@ -192,11 +192,12 @@ def ts_video_pts(path):
                 v = (((b[q] >> 1) & 7) << 30) | (b[q + 1] << 22) | ((b[q + 2] >> 1) << 15) \
                     | (b[q + 3] << 7) | (b[q + 4] >> 1)
                 pts.append(v)
-    # unwrap 33-bit clock
-    out, add, prev = [], 0, None
+    # Unwrap the 33-bit clock: take each value's copy (v + k * 2**33) nearest the
+    # previous one. Frames arrive in decode order, so a B-frame read after the
+    # wrap can still belong before it.
+    out = []
     for v in pts:
-        if prev is not None and v + add < prev - 2 ** 32:
-            add += 2 ** 33
-        out.append(v + add)
-        prev = v + add
+        if out:
+            v += round((out[-1] - v) / 2 ** 33) * 2 ** 33
+        out.append(v)
     return out

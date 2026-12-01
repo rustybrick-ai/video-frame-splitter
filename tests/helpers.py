@@ -84,6 +84,7 @@ CODECS = {
     "mjpeg": ("mjpeg", ["-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj420p"]),
     "prores": ("prores_ks", ["-c:v", "prores_ks", "-profile:v", "3"]),
     "ffv1": ("ffv1", ["-c:v", "ffv1"]),
+    "mpeg2": ("mpeg2video", ["-c:v", "mpeg2video", "-q:v", "1", "-bf", "2"]),
 }
 
 

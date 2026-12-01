@@ -140,6 +140,12 @@ class VideoInfo:
     duration: Optional[float]
     file_duration: Optional[float]   # playback length of the whole file (honours edit lists)
     rotation: int            # display rotation ffmpeg auto-applies (clockwise, 0/90/180/270)
+    forced_format: Optional[str] = None   # set when the file had to be opened with -f
+
+    @property
+    def input_args(self) -> list:
+        """ffmpeg/ffprobe options that go before ``-i`` to open this file."""
+        return ["-f", self.forced_format] if self.forced_format else []
 
     @property
     def has_real_timestamps(self) -> bool:
@@ -174,14 +180,24 @@ def _rotation_from_stream(stream: dict) -> int:
     return int(round(-rot)) % 360
 
 
+# MPEG transport stream file names. ffmpeg recognises a transport stream by
+# its first few KB; a recorder that leaves zeros or junk at the start of the
+# file hides it, so these are retried with the TS reader forced.
+TS_SUFFIXES = {".ts", ".mts", ".m2ts", ".m2t", ".tp", ".trp"}
+
+
 def probe(video: Path) -> VideoInfo:
     video = Path(video)
     if not video.is_file():
         raise VsplitError(f"Video not found: {video}")
-    proc = run_tool([
-        ffprobe_path(), "-v", "error", "-select_streams", "v",
-        "-show_streams", "-show_format", "-of", "json", media_arg(video),
-    ])
+    forced = None
+    cmd = [ffprobe_path(), "-v", "error", "-select_streams", "v",
+           "-show_streams", "-show_format", "-of", "json"]
+    proc = run_tool(cmd + [media_arg(video)])
+    if proc.returncode != 0 and video.suffix.lower() in TS_SUFFIXES:
+        retry = run_tool(cmd + ["-f", "mpegts", media_arg(video)])
+        if retry.returncode == 0:
+            proc, forced = retry, "mpegts"
     if proc.returncode != 0:
         msg = (proc.stderr.strip().splitlines() or ["unknown error"])[-1]
         msg = msg.replace(media_arg(video) + ": ", "")
@@ -213,4 +229,26 @@ def probe(video: Path) -> VideoInfo:
         duration=duration,
         file_duration=_float_or_none(fmt_dur),
         rotation=_rotation_from_stream(s),
+        forced_format=forced,
     )
+
+
+def count_packets(video: Path, info: VideoInfo) -> tuple:
+    """(packets, packets without a timestamp, packets flagged corrupt) of the video stream.
+
+    Only MPEG transport/program streams can leave a frame without a timestamp
+    of its own; ffmpeg then estimates one. The corrupt flag (lost or damaged
+    transport packets) is reported by ffmpeg 5 and newer.
+    """
+    proc = run_tool([ffprobe_path(), "-v", "error", *info.input_args, "-i", media_arg(video),
+                     "-select_streams", str(info.index),
+                     "-show_entries", "packet=pts,flags", "-of", "csv=p=0"])
+    total = no_pts = corrupt = 0
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(",")       # newer ffprobe adds a trailing ","
+        if len(parts) < 2 or not parts[0]:
+            continue
+        total += 1
+        no_pts += parts[0] == "N/A"
+        corrupt += "C" in parts[1]
+    return total, no_pts, corrupt
