@@ -19,5 +19,17 @@ class OutputConflict(VsplitError):
         self.existing = existing
 
 
+class UncertainTiming(VsplitError):
+    """Some frame times cannot be trusted, so nothing was written.
+
+    ``reasons`` lists why. Pass ``allow_uncertain=True`` to split anyway; the
+    reasons are then returned as warnings.
+    """
+
+    def __init__(self, message: str, reasons: list) -> None:
+        super().__init__(message)
+        self.reasons = reasons
+
+
 class Cancelled(VsplitError):
     """The run was cancelled by the caller."""

@@ -21,7 +21,7 @@ import pytest
 
 import rawtimes
 from helpers import expected_name, ffprobe_times
-from vsplit import VsplitError, split
+from vsplit import UncertainTiming, VsplitError, split
 from vsplit.ffmpeg_tools import ffmpeg_major_minor, probe
 
 pytestmark = pytest.mark.real
@@ -123,7 +123,17 @@ def test_real_device_file(name, real_dir, tmp_path):
         return
 
     info = probe(video)
-    res = split(video, tmp_path / "out", every=1, fmt="jpg", decimals=6)
+    if name in CUT_OFF | ENCRYPTED:
+        # broken data is refused by default with nothing written (a cut-off
+        # file only when ffmpeg reports the broken last frames; ffmpeg 4 may
+        # not, and every frame it does give is checked exact below)
+        try:
+            split(video, tmp_path / "strict", every=1, fmt="jpg")
+            assert name not in ENCRYPTED, "encrypted file was not refused"
+        except UncertainTiming:
+            assert not list((tmp_path / "strict").glob("*.jpg"))
+    res = split(video, tmp_path / "out", every=1, fmt="jpg", decimals=6,
+                allow_uncertain=name in CUT_OFF | ENCRYPTED)
     times = [f.time for f in res.frames]
 
     assert times == sorted(ffprobe_times(video, str(info.index)))
@@ -135,7 +145,7 @@ def test_real_device_file(name, real_dir, tmp_path):
     else:
         assert times == raw
     if name in ENCRYPTED:
-        assert any("is damaged" in w for w in res.warnings)
+        assert any("problems decoding" in w for w in res.warnings)
     elif name not in CUT_OFF:
         assert res.warnings == []          # healthy recordings: no false alarms
     for f in res.frames:
@@ -144,7 +154,8 @@ def test_real_device_file(name, real_dir, tmp_path):
     # --fps must pick K from the real rate: one of the two whole numbers
     # nearest rate / 5 (header rates like 90000/1 or 59.94-for-29.97 fail this)
     if len(times) > 1 and name not in CUT_OFF:
-        assert split(video, tmp_path / "fps", fps=5).every in sane_k(times, 5)
+        assert split(video, tmp_path / "fps", fps=5,
+                     allow_uncertain=name in ENCRYPTED).every in sane_k(times, 5)
 
 
 def sane_k(times, target):

@@ -10,7 +10,7 @@ from typing import Optional, Sequence
 
 from . import __version__
 from .core import FORMATS, MAX_DECIMALS, ROTATIONS, split
-from .errors import Cancelled, OutputConflict, VsplitError
+from .errors import Cancelled, OutputConflict, UncertainTiming, VsplitError
 
 
 def positive_int(text: str) -> int:
@@ -46,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "exact times always go to frame_times.csv")
     p.add_argument("--overwrite", action="store_true",
                    help="replace frames left in the output folder by an earlier run")
+    p.add_argument("--allow-uncertain", action="store_true",
+                   help="split even if some frame times cannot be trusted (estimated "
+                        "timestamps, damaged file); the reasons are printed as warnings")
     p.add_argument("--no-autorotate", action="store_true",
                    help="ignore the rotation stored in the video's metadata")
     p.add_argument("-q", "--quiet", action="store_true", help="only print errors")
@@ -76,11 +79,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = split(
             args.video, args.out, fps=fps, every=args.every, rotate=args.rotate,
             fmt=args.format, decimals=args.decimals, overwrite=args.overwrite,
+            allow_uncertain=args.allow_uncertain,
             autorotate=not args.no_autorotate, progress=progress, log=log,
         )
     except OutputConflict as e:
         print(f"\nvsplit: {e} (use --overwrite or -o)", file=sys.stderr)
         return 1
+    except UncertainTiming as e:
+        print(f"\nvsplit: {e}", file=sys.stderr)
+        return 3
     except KeyboardInterrupt:
         print("\nvsplit: interrupted", file=sys.stderr)
         return 130

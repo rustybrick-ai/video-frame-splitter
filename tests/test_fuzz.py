@@ -13,7 +13,6 @@ import rawtimes
 from helpers import expected_name, make_video, read_manifest
 from vsplit import VsplitError, split
 
-pytestmark = pytest.mark.slow
 
 
 def mutate(data, rng, kind):

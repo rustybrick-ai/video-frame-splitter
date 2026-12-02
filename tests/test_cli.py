@@ -62,3 +62,16 @@ def test_runs_as_module(video, tmp_path):
                         "--every", "30", "--json"], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr
     assert json.loads(p.stdout)["frames"] == 3
+
+
+def test_untrusted_times_exit_code_3_and_allow_flag(tmp_path, capsys):
+    from helpers import ffmpeg_path, run
+    from vsplit.cli import main
+    raw = tmp_path / "dump.h264"
+    run([ffmpeg_path(), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=30",
+         "-frames:v", "30", "-c:v", "libx264", "-f", "h264", str(raw)])
+    assert main([str(raw), "-o", str(tmp_path / "a"), "--all", "-q"]) == 3
+    assert "cannot be trusted" in capsys.readouterr().err
+    assert not list((tmp_path / "a").glob("*.png"))
+    assert main([str(raw), "-o", str(tmp_path / "b"), "--all", "-q", "--allow-uncertain"]) == 0
+    assert len(list((tmp_path / "b").glob("*.png"))) == 30

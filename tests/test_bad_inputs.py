@@ -8,7 +8,7 @@ from fractions import Fraction
 import pytest
 
 from helpers import ffprobe_times, make_video, passthrough, read_frame, run, verify
-from vsplit import VsplitError, split
+from vsplit import UncertainTiming, VsplitError, split
 from vsplit.cli import main
 from vsplit.ffmpeg_tools import ffmpeg_path, probe
 
@@ -45,14 +45,17 @@ def test_cover_art_is_not_a_video(tmp_path):
 
 @pytest.mark.parametrize("codec,fmt", [("libx264", "h264"), ("libx265", "hevc"), ("mpeg4", "m4v"),
                                        ("mjpeg", "mjpeg")])
-def test_raw_stream_warns_that_times_are_estimated(codec, fmt, tmp_path):
+def test_raw_stream_is_refused_unless_allowed(codec, fmt, tmp_path):
     from helpers import encoders
     if codec not in encoders():
         pytest.skip(codec)
     raw = tmp_path / f"dump.{fmt}.raw"
     ff("-f", "lavfi", "-i", "testsrc2=s=320x240:r=30", "-frames:v", "60", "-c:v", codec,
        "-f", fmt, raw)
-    res = split(raw, tmp_path / "out", every=1)
+    with pytest.raises(UncertainTiming, match="no timestamps"):
+        split(raw, tmp_path / "out", every=1)
+    assert not list((tmp_path / "out").glob("*.png"))
+    res = split(raw, tmp_path / "out", every=1, allow_uncertain=True)
     assert len(res.frames) == 60
     assert res.warnings and "no timestamps" in res.warnings[0]
 
@@ -211,7 +214,7 @@ def test_unknown_frame_rate_with_fps_request_warns(video, tmp_path, monkeypatch)
     assert "does not state its frame rate" in res.warnings[0]
 
 
-def test_cut_off_recording_warns(vids, tmp_path):
+def test_cut_off_recording_with_broken_data(vids, tmp_path):
     # index says 300 frames, but the file stops after the first ~third of its data
     full = make_video(vids / "cutoff_src.mov", rate="30", frames=300, codec="mjpeg")
     data = full.read_bytes()
@@ -222,7 +225,9 @@ def test_cut_off_recording_warns(vids, tmp_path):
     cut = tmp_path / "cut.mov"
     keep = mdat + (moov - mdat) // 3
     cut.write_bytes(data[:keep] + b"\0" * (moov - keep) + data[moov:])   # data gone, index kept
-    res = split(cut, tmp_path / "out", every=1)
+    with pytest.raises(UncertainTiming, match="problems decoding"):
+        split(cut, tmp_path / "out", every=1)
+    res = split(cut, tmp_path / "out", every=1, allow_uncertain=True)
     assert len(res.frames) < 300
     assert any("index lists 300 frames" in w for w in res.warnings)
 
@@ -250,15 +255,24 @@ def test_damaged_data_is_reported(ext, vids, tmp_path):
     data[mid:mid + 20000] = bytes(20000)
     broken = tmp_path / f"broken.{ext}"
     broken.write_bytes(bytes(data))
-    try:
-        res = split(broken, tmp_path / "out", every=1)
-    except VsplitError:
-        return
-    assert any("damaged" in w or "No frames between" in w for w in res.warnings), res.warnings
+    with pytest.raises(VsplitError):     # refused: damaged data, untrusted times
+        split(broken, tmp_path / "out", every=1)
+    assert not list((tmp_path / "out").glob("*.png"))
 
 
 def test_long_hole_in_the_timeline_is_reported(vids, tmp_path):
-    holed = make_video(vids / "hole.mkv", rate="25", frames=100, codec="ffv1",
-                       setpts="N/25+if(gte(N,50),10,0)")
+    # frames 40 ms apart, with holes of 1.2 s (after frame 30) and 1.5 s (after 60):
+    # the larger one is reported, judged against the usual spacing
+    holed = make_video(vids / "hole2.mkv", rate="25", frames=100, codec="ffv1",
+                       setpts="N/25+if(gte(N,31),1.16,0)+if(gte(N,61),1.46,0)")
     res = split(holed, tmp_path / "out", every=1)
-    assert any("No frames between 1.960 s and 12.000 s" in w for w in res.warnings), res.warnings
+    assert [w for w in res.warnings if "No frames between" in w] == [
+        "No frames between 3.560 s and 5.060 s (1.5 s; frames are usually 40 ms apart). "
+        "Unless the recording paused, the file is damaged there."]
+
+
+def test_ordinary_variable_spacing_is_not_a_hole(vids, tmp_path):
+    # phone-style: spacing jumps between 33 ms and 330 ms (10x), not beyond
+    video = make_video(vids / "vfr_10x.mkv", rate="30", frames=60, codec="ffv1",
+                       setpts="N/30+floor(N/10)*0.297")
+    assert split(video, tmp_path / "out", every=1).warnings == []

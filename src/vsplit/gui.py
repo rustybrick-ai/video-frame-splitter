@@ -14,7 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
 from .core import FORMATS, MAX_DECIMALS, ROTATIONS, default_out_dir, preview, split
-from .errors import Cancelled, OutputConflict, VsplitError
+from .errors import Cancelled, OutputConflict, UncertainTiming, VsplitError
 
 VIDEO_TYPES = [("Video", "*.mp4 *.mov *.m4v *.mkv *.avi *.ts *.m2ts *.mts *.mpg *.mpeg *.webm"),
                ("All files", "*.*")]
@@ -179,7 +179,7 @@ class App:
                     rotate=int(self.var_rotate.get()), fmt=self.var_format.get(),
                     decimals=decimals, autorotate=bool(self.var_autorotate.get()))
 
-    def start(self, overwrite: bool = False) -> None:
+    def start(self, overwrite: bool = False, allow_uncertain: bool = False) -> None:
         if self._worker is not None:
             return
         try:
@@ -198,11 +198,12 @@ class App:
 
         def work() -> None:
             try:
-                res = split(**opts, overwrite=overwrite, cancel=cancel,
+                res = split(**opts, overwrite=overwrite, allow_uncertain=allow_uncertain,
+                            cancel=cancel,
                             progress=lambda d, t: self._events.put(("progress", d, t)))
                 self._events.put(("done", res))
             except BaseException as e:  # reported on the Tk thread
-                self._events.put(("error", e, opts))
+                self._events.put(("error", e, overwrite, allow_uncertain))
 
         self._worker = threading.Thread(target=work, daemon=True)
         self._worker.start()
@@ -240,7 +241,7 @@ class App:
                         self.ask.showwarning("Check the result", "\n\n".join(res.warnings))
                 elif kind == "error":
                     self._finish()
-                    _k, err, opts = ev
+                    _k, err, overwrite, allow_uncertain = ev
                     self.last_error = err
                     if isinstance(err, OutputConflict):
                         self.var_status.set("Output folder has frames from an earlier run.")
@@ -248,7 +249,14 @@ class App:
                                 "Replace earlier frames?",
                                 f"{err}\n\nReplace the {len(err.existing)} earlier file(s)? "
                                 "Other files in the folder are not touched."):
-                            self.start(overwrite=True)
+                            self.start(overwrite=True, allow_uncertain=allow_uncertain)
+                    elif isinstance(err, UncertainTiming):
+                        self.var_status.set("Not split: some frame times cannot be trusted.")
+                        if self.ask.askyesno(
+                                "Frame times cannot be trusted",
+                                "\n\n".join(err.reasons) + "\n\nNothing was written. "
+                                "Split anyway? The file names may not be the true times."):
+                            self.start(overwrite=overwrite, allow_uncertain=True)
                     elif isinstance(err, Cancelled):
                         self.var_status.set("Cancelled. Nothing was written.")
                     else:

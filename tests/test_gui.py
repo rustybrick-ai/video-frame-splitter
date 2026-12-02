@@ -156,3 +156,23 @@ def test_preview_shows_rotation(app, video, rotate, size):
     app.preview_size = None
     app.refresh_preview()
     pump(app, lambda: getattr(app, "preview_size", None) == size)
+
+
+@pytest.mark.parametrize("answer", [False, True])
+def test_untrusted_times_ask_before_splitting(app, tmp_path, answer):
+    from helpers import ffmpeg_path, run
+    raw = tmp_path / "dump.h264"           # stores no timestamps
+    run([ffmpeg_path(), "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=30",
+         "-frames:v", "30", "-c:v", "libx264", "-f", "h264", str(raw)])
+    app.dialogs.answer = answer
+    app.var_video.set(str(raw))
+    app.var_out.set(str(tmp_path / "out"))
+    app.var_mode.set("all")
+    app.start()
+    if answer:
+        pump(app, lambda: app.last_result is not None)
+        assert len(app.last_result.frames) == 30 and app.last_result.warnings
+    else:
+        pump(app, lambda: bool(app.dialogs.questions) and not app.busy)
+        assert not list((tmp_path / "out").glob("*.png"))
+    assert "no timestamps" in app.dialogs.questions[0]

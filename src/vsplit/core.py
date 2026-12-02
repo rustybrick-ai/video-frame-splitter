@@ -36,7 +36,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from .errors import Cancelled, OutputConflict, VsplitError
+from .errors import Cancelled, OutputConflict, UncertainTiming, VsplitError
 from .ffmpeg_tools import (
     _CREATIONFLAGS, encoder_clock_args, ffmpeg_path, ffmpeg_version, media_arg,
     passthrough_args, probe, stored_timestamps,
@@ -161,6 +161,7 @@ def split(
     fmt: str = "png",
     decimals: int = 3,
     overwrite: bool = False,
+    allow_uncertain: bool = False,
     autorotate: bool = True,
     progress: Optional[ProgressFn] = None,
     cancel: Optional[threading.Event] = None,
@@ -177,6 +178,10 @@ def split(
     * ``overwrite``: replace frames from an earlier run in ``out_dir``. Without
       it, such leftovers raise :class:`OutputConflict`. Other files are never
       touched.
+    * ``allow_uncertain``: by default, if any frame time cannot be trusted
+      (the file stores no timestamp for it, or ffmpeg reports damage), nothing
+      is written and :class:`UncertainTiming` is raised. With True the frames
+      are written and the reasons returned in ``warnings``.
     """
     say = log or (lambda _m: None)
     _validate(fps, every, rotate, fmt, decimals)
@@ -288,6 +293,22 @@ def split(
                         None)
             raise VsplitError(f"{len(clashes)} file name(s) collide at {decimals} decimals "
                               f"(e.g. {clashes[0]}). Use {need} or more decimals.")
+        uncertain = []           # reasons some frame times cannot be trusted
+        if not info.has_real_timestamps and len(frames) > 1:
+            uncertain.append(
+                f"{video.name} is a raw '{info.container}' stream with no timestamps of its "
+                f"own; frame times would assume a constant {float(info.fps):g} fps.")
+        if estimated:
+            uncertain.append(
+                f"{estimated} of the {len(frames)} frames have no timestamp of their own in "
+                "the file; ffmpeg estimated their times.")
+        if damage:
+            uncertain.append(
+                f"ffmpeg reported {damage} problems decoding the file (lost or broken data). "
+                "A frame whose timestamp was destroyed gets an estimated one, and images "
+                "near the damage can show a smeared or wrong picture.")
+        if uncertain and not allow_uncertain:
+            raise _uncertain(video, uncertain)
         if cancel is not None and cancel.is_set():
             raise Cancelled("Cancelled.")
 
@@ -321,20 +342,7 @@ def split(
     gap = _largest_gap(frames)
     if gap:
         warnings.append(gap)
-    if not info.has_real_timestamps:
-        warnings.append(
-            f"{video.name} is a raw '{info.container}' stream with no timestamps of its own; "
-            f"frame times assume a constant {float(info.fps):g} fps.")
-    if estimated:
-        warnings.append(
-            f"{estimated} of the {len(frames)} frames saved have no timestamp of their own in "
-            f"{video.name}; ffmpeg estimated their times, so their names can be wrong.")
-    if damage:
-        warnings.append(
-            f"{video.name} is damaged: ffmpeg reported {damage} problems decoding it. "
-            "Frames near the damage can show a smeared or wrong picture (the decoder fills "
-            "gaps from other frames), and a frame whose timestamp was destroyed gets an "
-            "estimated one.")
+    warnings += uncertain     # only reached with allow_uncertain=True
     for w in warnings:
         say(f"warning: {w}")
     say(f"wrote {len(frames)} frames to {out_dir}")
@@ -343,6 +351,14 @@ def split(
         decimals=decimals, time_base=time_base, ffmpeg_version=ffmpeg_version(),
         warnings=warnings,
     )
+
+
+def _uncertain(video: Path, reasons: List[str]) -> UncertainTiming:
+    return UncertainTiming(
+        f"Not splitting {video.name}: some frame times cannot be trusted.\n"
+        + "".join(f"- {r}\n" for r in reasons)
+        + "Nothing was written. Use allow_uncertain=True (CLI: --allow-uncertain) to split "
+        "anyway.", reasons)
 
 
 def _check_timeline(frames: List[Frame], cause: str) -> None:

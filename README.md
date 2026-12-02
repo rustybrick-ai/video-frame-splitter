@@ -39,7 +39,7 @@ vsplit clip.mp4 -d 6                  # 6 decimals in names: 120.000000.png
 ```
 
 Run `vsplit --help` for every option. Exit code is 0 on success, 1 on error,
-2 for bad arguments.
+2 for bad arguments, 3 when frame times cannot be trusted (see below).
 
 Desktop window: `vsplit-gui`. It does the same thing and has a rotation preview.
 
@@ -89,8 +89,8 @@ decoded.
 
 Cover art and thumbnail streams are skipped: the largest real video stream is
 used, as video players do. Raw `.h264`/`.hevc` dumps have no timestamps, so
-their times assume a constant frame rate; vsplit warns when that happens
-(`result.warnings`). Run one vsplit at a time per output folder.
+they are refused unless `allow_uncertain` is set (see below). Run one vsplit
+at a time per output folder.
 
 ### Frame rate for `--fps`
 
@@ -102,10 +102,26 @@ first 10 s of decoded frames, because the header value there can be missing
 or count fields as frames (interlaced AVCHD reports 59.94 for 29.97 fps
 video).
 
-### Damaged files and frames without a timestamp
+### When times cannot be trusted, nothing is split
 
-vsplit checks every saved frame's timestamp against the timestamps the file
-stores. These are reported in `result.warnings`:
+vsplit checks every frame's timestamp against the timestamps the file
+stores. If any frame time cannot be trusted, it writes nothing and raises
+`UncertainTiming` (CLI: exit code 3), listing the reasons. An earlier output
+folder is left as it was. The reasons are:
+
+- the file is a raw stream (`.h264`, `.hevc`, MJPEG, image pipe) that
+  stores no timestamps;
+- some frames have no timestamp of their own (see below), so ffmpeg
+  estimated them;
+- ffmpeg reports damage while decoding.
+
+`allow_uncertain=True` (CLI `--allow-uncertain`; the desktop window asks)
+splits anyway and returns the reasons in `result.warnings`.
+
+These only warn, because every saved time is still exact: a file that looks
+cut off, a long hole in the timeline, and a file that states no frame rate.
+
+Details:
 
 - **Frames without a timestamp of their own.** MPEG transport and program
   streams (`.ts`, `.mts`, `.mpg`, `.vob`) may legally leave frames without

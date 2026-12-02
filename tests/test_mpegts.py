@@ -13,7 +13,7 @@ import pytest
 
 import rawtimes
 from helpers import ffprobe_times, has_encoder, make_video, read_frame, run
-from vsplit import VsplitError, split
+from vsplit import UncertainTiming, VsplitError, split
 from vsplit.ffmpeg_tools import ffmpeg_major_minor, ffmpeg_path, probe
 
 TS = 188
@@ -197,29 +197,22 @@ def test_unreadable_file_with_ts_name_still_errors_cleanly(tmp_path):
 
 # ---------------------------------------------------------------- frames without timestamps
 @pytest.mark.parametrize("pattern", ["every_other", "keyframes_only", "first_only"])
-def test_frames_without_timestamp_are_reported(pattern, base, tmp_path):
+def test_frames_without_timestamp_are_refused(pattern, base, tmp_path):
     keep = {"every_other": lambda i: i % 2 == 0, "keyframes_only": lambda i: i % 60 == 0,
             "first_only": lambda i: i == 0}[pattern]
     video = tmp_path / "missing.ts"
     video.write_bytes(strip_timestamps(base.read_bytes(), keep))
-    try:
-        res = split(video, tmp_path / "out", every=1)
-    except VsplitError as e:                     # estimates out of order: refused, also fine
-        assert "no timestamp of their own" in str(e)
-        return
-    assert any("no timestamp of their own" in w for w in res.warnings), res.warnings
+    with pytest.raises(VsplitError, match="no timestamp of their own"):
+        split(video, tmp_path / "out", every=1)
+    assert not list((tmp_path / "out").glob("*.png"))
 
 
-def test_program_stream_without_timestamps_is_never_silent(vids, tmp_path):
+def test_program_stream_without_timestamps_is_refused(vids, tmp_path):
     # DVD-style .mpg/.vob: only some frames carry a timestamp
     need("mpeg2")
     video = make_video(vids / "ps_mpeg2.mpg", rate="25", frames=300, codec="mpeg2")
-    try:
-        res = split(video, tmp_path / "out", every=1)
-    except VsplitError as e:
-        assert "no timestamp of their own" in str(e)
-        return
-    assert any("no timestamp of their own" in w for w in res.warnings)
+    with pytest.raises(VsplitError, match="no timestamp of their own"):
+        split(video, tmp_path / "out", every=1)
 
 
 # ---------------------------------------------------------------- damaged transport
@@ -229,12 +222,18 @@ def test_lost_packets_keep_stored_times_and_warn(loss, base, tmp_path):
     video = tmp_path / "lossy.ts"
     video.write_bytes(edit_video_packets(base.read_bytes(),
                                          lambda pk: b"" if rng.random() < loss else pk))
-    res = split(video, tmp_path / "out", every=1)
-    # every name is a time the file actually stores; none invented
+    try:
+        split(video, tmp_path / "strict", every=1)
+        damage_seen = False
+    except UncertainTiming:
+        damage_seen = True
+        assert not list((tmp_path / "strict").glob("*.png"))
+    # when allowed anyway, every name is a time the file actually stores
+    res = split(video, tmp_path / "out", every=1, allow_uncertain=True)
     assert {f.time for f in res.frames} <= stored_times(video)
     assert [f.time for f in res.frames] == ffprobe_times(video)
     new_ffmpeg()
-    assert any("damaged" in w for w in res.warnings)
+    assert damage_seen and any("problems decoding" in w for w in res.warnings)
 
 
 def test_repeated_packets_are_refused_not_guessed(base, tmp_path):
