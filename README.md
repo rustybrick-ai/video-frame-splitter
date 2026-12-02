@@ -92,25 +92,43 @@ used, as video players do. Raw `.h264`/`.hevc` dumps have no timestamps, so
 their times assume a constant frame rate; vsplit warns when that happens
 (`result.warnings`). Run one vsplit at a time per output folder.
 
-### MPEG transport streams (.ts, .mts, .m2ts)
+### Frame rate for `--fps`
 
-Broadcast, camcorder (AVCHD) and Blu-ray files work like any other: each
-frame's time is the 90 kHz PTS stored in the file, including across the
-33-bit clock wrap (every 26.5 hours of clock). Three things are specific to
-these files:
+K comes from the average frame rate. ffprobe's `r_frame_rate` is never used:
+for variable-frame-rate video it is a guess, and in transport streams often
+the 90 kHz clock itself (`90000/1`). For MPEG transport and program streams,
+and any file that states no average rate, vsplit measures the rate from the
+first 10 s of decoded frames, because the header value there can be missing
+or count fields as frames (interlaced AVCHD reports 59.94 for 29.97 fps
+video).
 
-- **Zeros or junk before the stream** (some recorders and recovered files)
-  hide it from ffmpeg's format detection. vsplit then opens files named
-  `.ts`/`.mts`/`.m2ts`/`.m2t`/`.tp`/`.trp` as transport streams anyway.
-- **Frames without a timestamp.** The standard lets a frame go without one;
-  ffmpeg then estimates it. vsplit counts these and warns, because an
-  estimated name can be wrong (on ffmpeg 4 it often is). If the estimates
-  overlap, vsplit refuses the file. The same applies to MPEG program streams
-  (`.mpg`, `.vob`), where most frames carry no timestamp.
-- **Lost or damaged packets** (dropped signal, bad transfer). Every name is
-  still a time the file stores, but the decoder may fill the gap with a
-  smeared or older picture. vsplit warns when ffmpeg flags damaged packets
-  (ffmpeg 7 or newer).
+### Damaged files and frames without a timestamp
+
+vsplit checks every saved frame's timestamp against the timestamps the file
+stores. These are reported in `result.warnings`:
+
+- **Frames without a timestamp of their own.** MPEG transport and program
+  streams (`.ts`, `.mts`, `.mpg`, `.vob`) may legally leave frames without
+  one, and damage can destroy one. ffmpeg then estimates the time, so the
+  name can be wrong (ffmpeg 4 often gets it wrong). If the estimates come out
+  of order, vsplit refuses the file.
+- **Decoding problems** (lost packets, broken data). The decoder fills gaps
+  with parts of other frames, so images near the damage can show a smeared
+  or wrong picture.
+- **A hole in the timeline** of over 1 s and over 10x the usual frame
+  spacing: frames are missing there, or the recording paused.
+
+Healthy recordings, including transport streams picked up mid-stream, give
+no warnings. Limits: a decoder sometimes conceals damage without reporting
+it, and damage that still reads as valid data (such as a corrupted time
+scale) cannot be told apart from a real file by any tool. AVI stores no
+timestamps at all, so its times are frame number / rate; a damaged AVI that
+loses or repeats frames shifts every later time.
+
+Transport streams with zeros or junk before the first packet (some recorders,
+recovered files) are not recognised by ffmpeg's format detection; vsplit opens
+files named `.ts`/`.mts`/`.m2ts`/`.m2t`/`.tp`/`.trp` as transport streams
+anyway.
 
 Frames are written to a hidden staging folder and moved into place only after
 the whole run succeeds, so a failed or cancelled run leaves the output folder
@@ -173,6 +191,10 @@ The cases include:
   cut mid-packet, padded with zeros or junk, missing timestamps, losing
   0.1-5 % of packets, or repeating packets. Damaged files are made by editing
   the transport packets directly.
+- **Fuzzing:** videos in six codec/container pairs, truncated, bit-flipped,
+  zeroed, cut or repeated at seeded random places. Whatever happens, vsplit
+  must not crash, must leave no images when it refuses, and every name must
+  match the time stored in the file unless it warned.
 - **Timing edge cases:** variable frame rate, audio that starts before the
   video, and recordings up to 3 hours long.
 - **Rotation:** every stored/requested combination.

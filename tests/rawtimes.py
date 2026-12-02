@@ -158,8 +158,16 @@ def ts_video_pts(path):
     if b[0] != 0x47 and len(b) > 196 and b[4] == 0x47 and b[196] == 0x47:
         stride, start = 192, 4          # M2TS/MTS: 4-byte timestamp before each packet
     pmt_pids, video_pid, pts = set(), None, []
-    for o in range(start, len(b) - 187, stride):
+    o = start - stride
+    while True:
+        o += stride
+        if o > len(b) - 188:
+            break
         if b[o] != 0x47:
+            # lost sync (bytes missing or inserted): find the next offset where
+            # two packets in a row start with the sync byte, as a TS reader does
+            o = next((i for i in range(o + 1, len(b) - stride)
+                      if b[i] == 0x47 and b[i + stride] == 0x47), len(b)) - stride
             continue
         pid = ((b[o + 1] & 0x1F) << 8) | b[o + 2]
         pusi = b[o + 1] & 0x40

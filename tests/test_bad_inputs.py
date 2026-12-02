@@ -238,3 +238,27 @@ def test_ffmpeg_errors_are_readable(tmp_path, monkeypatch):
     with pytest.raises(VsplitError) as e:
         split(src, tmp_path / "out")
     assert "showinfo" not in str(e.value) and "no_such_encoder" in str(e.value)
+
+
+@pytest.mark.parametrize("ext", ["mkv", "mp4", "ts"])
+def test_damaged_data_is_reported(ext, vids, tmp_path):
+    # a block of zeros in the middle: the decoder conceals it with other
+    # pictures, so the images there are unreliable and vsplit must say so
+    video = make_video(vids / f"damage_base.{ext}", rate="25", frames=250, codec="h264_bf")
+    data = bytearray(video.read_bytes())
+    mid = len(data) // 2
+    data[mid:mid + 20000] = bytes(20000)
+    broken = tmp_path / f"broken.{ext}"
+    broken.write_bytes(bytes(data))
+    try:
+        res = split(broken, tmp_path / "out", every=1)
+    except VsplitError:
+        return
+    assert any("damaged" in w or "No frames between" in w for w in res.warnings), res.warnings
+
+
+def test_long_hole_in_the_timeline_is_reported(vids, tmp_path):
+    holed = make_video(vids / "hole.mkv", rate="25", frames=100, codec="ffv1",
+                       setpts="N/25+if(gte(N,50),10,0)")
+    res = split(holed, tmp_path / "out", every=1)
+    assert any("No frames between 1.960 s and 12.000 s" in w for w in res.warnings), res.warnings

@@ -155,6 +155,7 @@ def test_recording_picked_up_mid_stream(base, tmp_path):
     res = split(cut, tmp_path / "out", every=1)
     ns = check_pixels(res, 30)
     assert ns[0] > 0 and ns == list(range(ns[0], 300))   # starts at a keyframe, none lost after
+    assert res.warnings == []      # skipping to the first keyframe is not damage
 
 
 def test_recording_cut_off_mid_packet(base, tmp_path):
@@ -204,9 +205,9 @@ def test_frames_without_timestamp_are_reported(pattern, base, tmp_path):
     try:
         res = split(video, tmp_path / "out", every=1)
     except VsplitError as e:                     # estimates out of order: refused, also fine
-        assert "carry no timestamp" in str(e)
+        assert "no timestamp of their own" in str(e)
         return
-    assert any("carry no timestamp" in w for w in res.warnings), res.warnings
+    assert any("no timestamp of their own" in w for w in res.warnings), res.warnings
 
 
 def test_program_stream_without_timestamps_is_never_silent(vids, tmp_path):
@@ -216,9 +217,9 @@ def test_program_stream_without_timestamps_is_never_silent(vids, tmp_path):
     try:
         res = split(video, tmp_path / "out", every=1)
     except VsplitError as e:
-        assert "carry no timestamp" in str(e)
+        assert "no timestamp of their own" in str(e)
         return
-    assert any("carry no timestamp" in w for w in res.warnings)
+    assert any("no timestamp of their own" in w for w in res.warnings)
 
 
 # ---------------------------------------------------------------- damaged transport
@@ -242,3 +243,26 @@ def test_repeated_packets_are_refused_not_guessed(base, tmp_path):
     with pytest.raises(VsplitError, match="same timestamp"):
         split(video, tmp_path / "out", every=1)
     assert not list((tmp_path / "out").glob("*.png"))
+
+
+# ---------------------------------------------------------------- frame rate for --fps
+@pytest.mark.parametrize("ext", ["ts", "mp4"])
+def test_variable_frame_rate_gets_a_real_average_rate(ext, vids, tmp_path):
+    # Phone video in TS: ffprobe gives no average rate and r_frame_rate is a
+    # clock tick (90000/1), which once made fps=5 keep every 18000th frame.
+    expr = "if(lt(N,60),N/30,if(lt(N,90),2+(N-60)/15,4+(N-90)/30))"
+    video = make_video(vids / f"vfr_rate.{ext}", rate="30", frames=180, setpts=expr,
+                       codec="h264_nob")
+    assert abs(probe(video).fps - Fraction(179 * 30, 209)) < 1   # 180 frames in 6.97 s
+    res = split(video, tmp_path / "out", fps=5)
+    assert res.every == 5 and len(res.frames) == 36
+
+
+def test_audio_stream_before_video_in_one_program(base, tmp_path):
+    av = tmp_path / "audio_first.ts"
+    ff("-f", "lavfi", "-i", "sine=sample_rate=48000", "-i", base, "-map", "0:a", "-map", "1:v",
+       "-c:v", "copy", "-c:a", "aac", "-shortest", av)
+    assert probe(av).index == 1
+    res = split(av, tmp_path / "out", fps=5)
+    assert res.every == 6
+    assert check_pixels(res, 30) == list(range(0, 300, 6))

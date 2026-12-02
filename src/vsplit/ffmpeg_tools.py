@@ -134,8 +134,8 @@ class VideoInfo:
     width: int
     height: int
     codec: str
-    avg_fps: Fraction        # 0 if unknown
-    r_fps: Fraction          # 0 if unknown
+    avg_fps: Fraction        # average frame rate; measured if the file states none; 0 if unknown
+    r_fps: Fraction          # ffprobe's r_frame_rate; often a clock tick, not a rate
     nb_frames: Optional[int]
     duration: Optional[float]
     file_duration: Optional[float]   # playback length of the whole file (honours edit lists)
@@ -155,8 +155,12 @@ class VideoInfo:
 
     @property
     def fps(self) -> Fraction:
-        """Best available frame-rate estimate (average, else nominal)."""
-        return self.avg_fps or self.r_fps
+        """Average frame rate, used to pick K for a target fps.
+
+        r_frame_rate is never used: for variable-frame-rate video it is a
+        guess, and in transport streams often the 90 kHz clock (90000/1).
+        """
+        return self.avg_fps
 
 
 def _rotation_from_stream(stream: dict) -> int:
@@ -214,16 +218,24 @@ def probe(video: Path) -> VideoInfo:
         raise VsplitError(f"{video.name} has no video stream.")
     s = max(streams, key=lambda s: (int(s.get("width") or 0) * int(s.get("height") or 0),
                                     -int(s["index"])))
+    container = str((data.get("format") or {}).get("format_name") or "?")
+    # In MPEG transport/program streams ffprobe's average rate comes from a
+    # short look at the start and can count fields as frames (interlaced
+    # AVCHD: 59.94 for 29.97 fps video), or be missing for variable-frame-rate
+    # video. Measure decoded frames instead.
+    avg_fps = _frac(s.get("avg_frame_rate"))
+    if container in ("mpegts", "mpeg") or not avg_fps:
+        avg_fps = measure_fps(video, int(s["index"]), ["-f", forced] if forced else []) or avg_fps
     nb = s.get("nb_frames")
     fmt_dur = (data.get("format") or {}).get("duration")
     duration = _float_or_none(s.get("duration") or fmt_dur)
     return VideoInfo(
         index=int(s["index"]),
-        container=str((data.get("format") or {}).get("format_name") or "?"),
+        container=container,
         width=int(s.get("width") or 0),
         height=int(s.get("height") or 0),
         codec=str(s.get("codec_name") or "?"),
-        avg_fps=_frac(s.get("avg_frame_rate")),
+        avg_fps=avg_fps,
         r_fps=_frac(s.get("r_frame_rate")),
         nb_frames=int(nb) if nb and str(nb).isdigit() and int(nb) > 0 else None,
         duration=duration,
@@ -233,22 +245,42 @@ def probe(video: Path) -> VideoInfo:
     )
 
 
-def count_packets(video: Path, info: VideoInfo) -> tuple:
-    """(packets, packets without a timestamp, packets flagged corrupt) of the video stream.
+def measure_fps(video: Path, index: int, input_args: list, seconds: int = 10) -> Fraction:
+    """Average frame rate of the first ``seconds`` of decoded video, or 0.
 
-    Only MPEG transport/program streams can leave a frame without a timestamp
-    of its own; ffmpeg then estimates one. The corrupt flag (lost or damaged
-    transport packets) is reported by ffmpeg 5 and newer.
+    For files that state no average rate, e.g. variable-frame-rate phone
+    video remuxed to MPEG-TS. Frames, not packets, are counted: interlaced
+    video can store each field in its own packet.
+    """
+    proc = run_tool([ffprobe_path(), "-v", "error", *input_args, "-i", media_arg(video),
+                     "-select_streams", str(index), "-read_intervals", f"%+{seconds}",
+                     "-show_entries", "stream=time_base:frame=best_effort_timestamp",
+                     "-of", "json"])
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return Fraction(0)
+    ts = sorted(int(f["best_effort_timestamp"]) for f in data.get("frames") or []
+                if "best_effort_timestamp" in f)
+    tb = _frac((data.get("streams") or [{}])[0].get("time_base"))
+    if len(ts) < 2 or ts[-1] == ts[0] or not tb:
+        return Fraction(0)
+    return Fraction(len(ts) - 1) / ((ts[-1] - ts[0]) * tb)
+
+
+def stored_timestamps(video: Path, info: VideoInfo) -> set:
+    """Every presentation timestamp the file stores for the video stream.
+
+    A decoded frame whose timestamp is not in this set got it from ffmpeg:
+    estimated because the file has none for it (allowed in MPEG transport
+    and program streams) or because damage destroyed it.
     """
     proc = run_tool([ffprobe_path(), "-v", "error", *info.input_args, "-i", media_arg(video),
                      "-select_streams", str(info.index),
-                     "-show_entries", "packet=pts,flags", "-of", "csv=p=0"])
-    total = no_pts = corrupt = 0
+                     "-show_entries", "packet=pts", "-of", "csv=p=0"])
+    stored = set()
     for line in proc.stdout.splitlines():
-        parts = line.strip().split(",")       # newer ffprobe adds a trailing ","
-        if len(parts) < 2 or not parts[0]:
-            continue
-        total += 1
-        no_pts += parts[0] == "N/A"
-        corrupt += "C" in parts[1]
-    return total, no_pts, corrupt
+        pts = line.strip().rstrip(",")       # newer ffprobe adds a trailing ","
+        if pts.lstrip("-").isdigit():
+            stored.add(int(pts))
+    return stored

@@ -12,6 +12,7 @@ variable these tests are skipped:
     VSPLIT_REAL_VIDEOS=~/.cache/vsplit-real pytest -m real
 """
 
+import math
 import os
 import urllib.request
 from pathlib import Path
@@ -79,6 +80,7 @@ FILES = {
 CUT_OFF = {"cut_off_vfr.mov", "cut_off.mp4"}
 NOT_A_VIDEO = {"hikvision_dvr.mp4"}
 NEEDS_FFMPEG_7 = {"fragmented.mp4"}       # ffmpeg 4.2 cannot read its encryption boxes
+ENCRYPTED = {"fragmented.mp4"}            # DRM-protected: decodes to garbage, must warn
 
 
 @pytest.fixture(scope="session")
@@ -131,8 +133,43 @@ def test_real_device_file(name, real_dir, tmp_path):
         # frames near the cut may not decode, but every one that does is exact
         assert set(times) <= set(raw) and len(times) > 100
     else:
-        assert not any("could be decoded" in w for w in res.warnings)
         assert times == raw
+    if name in ENCRYPTED:
+        assert any("is damaged" in w for w in res.warnings)
+    elif name not in CUT_OFF:
+        assert res.warnings == []          # healthy recordings: no false alarms
     for f in res.frames:
         assert f.path.name == expected_name(f.time, 6) + ".jpg"
+
+    # --fps must pick K from the real rate: one of the two whole numbers
+    # nearest rate / 5 (header rates like 90000/1 or 59.94-for-29.97 fail this)
+    if len(times) > 1 and name not in CUT_OFF:
+        assert split(video, tmp_path / "fps", fps=5).every in sane_k(times, 5)
+
+
+def sane_k(times, target):
+    rate = (len(times) - 1) / (times[-1] - times[0])
+    return {max(1, math.floor(rate / target)), max(1, math.ceil(rate / target))}
+
+
+PHONES = ["pixel7.mp4", "portrait_4k60.mp4", "iphone4.mov", "android_slowmo.mp4"]
+
+
+@pytest.mark.parametrize("name", PHONES)
+def test_phone_video_remuxed_to_mpegts(name, real_dir, tmp_path):
+    # remuxing keeps every timestamp, but the TS has no average rate and a
+    # 90 kHz clock as r_frame_rate
+    from helpers import run
+    from vsplit.ffmpeg_tools import ffmpeg_path, ffprobe_path
+    src = fetch(real_dir, name)
+    codec = run([ffprobe_path(), "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=codec_name", "-of", "csv=p=0", str(src)]).stdout.strip().strip(",")
+    ts = tmp_path / "remux.ts"
+    run([ffmpeg_path(), "-v", "error", "-i", str(src), "-map", "0:v:0", "-c", "copy",
+         "-bsf:v", f"{codec}_mp4toannexb", str(ts)])
+    a = split(src, tmp_path / "mp4", every=1, decimals=6)
+    b = split(ts, tmp_path / "ts", every=1, decimals=6)
+    assert [f.time for f in b.frames] == [f.time for f in a.frames]
+    assert [f.path.name for f in b.frames] == [f.path.name for f in a.frames]
+    assert split(ts, tmp_path / "ts5", fps=5).every in sane_k([f.time for f in a.frames], 5)
 

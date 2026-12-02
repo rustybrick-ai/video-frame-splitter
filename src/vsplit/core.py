@@ -38,8 +38,8 @@ from typing import Callable, List, Optional, Tuple
 
 from .errors import Cancelled, OutputConflict, VsplitError
 from .ffmpeg_tools import (
-    _CREATIONFLAGS, count_packets, encoder_clock_args, ffmpeg_path, ffmpeg_version, media_arg,
-    passthrough_args, probe,
+    _CREATIONFLAGS, encoder_clock_args, ffmpeg_path, ffmpeg_version, media_arg,
+    passthrough_args, probe, stored_timestamps,
 )
 
 FORMATS = {
@@ -57,6 +57,7 @@ _FRAME_NAME_RE = re.compile(r"^-?\d+(?:\.\d+)?\.(?:png|jpg|tiff)$", re.I)
 _TB_RE = re.compile(r"Parsed_showinfo_\d+.*config in time_base:\s*(\d+)/(\d+)")
 _FRAME_RE = re.compile(r"Parsed_showinfo_\d+.*\bn:\s*(\d+)\s+pts:\s*(\S+)\s+pts_time:\s*(\S+)")
 _SIZE_RE = re.compile(r"\bs:(\d+x\d+)")
+_LEVEL_RE = re.compile(r"\[(info|warning|error|fatal|panic)\] ")    # -loglevel level+info tags
 
 ProgressFn = Callable[[int, Optional[int]], None]
 LogFn = Callable[[str], None]
@@ -213,7 +214,7 @@ def split(
     # image2 treats '%' as a pattern character; a literal '%' must be '%%'.
     pattern = media_arg(staging).replace("%", "%%") + os.sep + "%09d" + ext
     cmd = [
-        ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "info",
+        ffmpeg_path(), "-hide_banner", "-nostdin", "-loglevel", "level+info",
         *([] if autorotate else ["-noautorotate"]),
         "-copyts",
         *info.input_args, "-i", media_arg(video),
@@ -229,15 +230,11 @@ def split(
         total = -(-info.nb_frames // K)
     elif info.duration and info.fps:
         total = max(1, int(info.duration * float(info.fps) / K + 0.5))
-    # MPEG transport/program streams may leave frames without a timestamp
-    # (ffmpeg then estimates one) and flag packets lost in transmission.
-    packets, no_pts, corrupt = (count_packets(video, info) if info.container in ("mpegts", "mpeg")
-                                else (0, 0, 0))
     say(f"source: {info.width}x{info.height} {info.codec} {float(info.fps):.4f} fps; "
         f"keeping every {K} frame(s); rotate={rotate}; format={fmt}")
 
     try:
-        times, time_base = _run_ffmpeg(cmd, progress, total, cancel)
+        times, time_base, damage = _run_ffmpeg(cmd, progress, total, cancel)
         written = sorted(staging.iterdir())
         if not written:
             raise VsplitError("No frames were decoded from the video.")
@@ -261,6 +258,13 @@ def split(
                     f"The video's format changes at source frame {i * K}, which restarts "
                     "ffmpeg's frame count; split the file at that point first.")
 
+        # Frames whose timestamp the file does not store were given one by
+        # ffmpeg (missing in the file, or destroyed by damage). AVI stores no
+        # presentation times at all: a frame's time is its position / rate.
+        check = info.has_real_timestamps and info.container != "avi"
+        stored = stored_timestamps(video, info) if check else set()
+        estimated = sum(1 for _n, pts, _size in times if pts not in stored) if stored else 0
+
         # Image i on disk is the i-th frame showinfo reported. Frame n=0 is
         # always kept, so times[0] is the first frame of the video.
         pts0 = times[0][1]
@@ -269,11 +273,11 @@ def split(
             t = (pts - pts0) * time_base
             frames.append(Frame(out_dir / (format_seconds(t, decimals) + ext), t, pts, n * K))
 
-        if no_pts:
-            cause = (f"{no_pts} of {packets} frames in the file carry no timestamp and "
+        if estimated:
+            cause = (f"{estimated} frames have no timestamp of their own in the file and "
                      "ffmpeg's estimates for them do not fit.")
-        elif corrupt:
-            cause = f"The file is damaged ({corrupt} video packets are broken or repeated)."
+        elif damage:
+            cause = f"The file is damaged (ffmpeg reported {damage} problems decoding it)."
         else:
             cause = "The file looks like several recordings joined together; split it first."
         _check_timeline(frames, cause)
@@ -314,19 +318,23 @@ def split(
             f"The file's index lists {info.nb_frames} frames but only about {decoded_at_most} "
             "could be decoded. The file may be cut off or damaged (or an edit list hides "
             "part of it).")
+    gap = _largest_gap(frames)
+    if gap:
+        warnings.append(gap)
     if not info.has_real_timestamps:
         warnings.append(
             f"{video.name} is a raw '{info.container}' stream with no timestamps of its own; "
             f"frame times assume a constant {float(info.fps):g} fps.")
-    if no_pts:
+    if estimated:
         warnings.append(
-            f"{no_pts} of {packets} frames in {video.name} carry no timestamp of their own; "
-            "ffmpeg estimated their times, so their names can be wrong.")
-    if corrupt:
+            f"{estimated} of the {len(frames)} frames saved have no timestamp of their own in "
+            f"{video.name}; ffmpeg estimated their times, so their names can be wrong.")
+    if damage:
         warnings.append(
-            f"{corrupt} video packets in {video.name} are damaged (data lost in recording or "
-            "transfer). Names are still the times stored in the file, but images near the "
-            "damage can show a smeared or wrong picture.")
+            f"{video.name} is damaged: ffmpeg reported {damage} problems decoding it. "
+            "Frames near the damage can show a smeared or wrong picture (the decoder fills "
+            "gaps from other frames), and a frame whose timestamp was destroyed gets an "
+            "estimated one.")
     for w in warnings:
         say(f"warning: {w}")
     say(f"wrote {len(frames)} frames to {out_dir}")
@@ -358,6 +366,26 @@ def _check_timeline(frames: List[Frame], cause: str) -> None:
                 f"({format_seconds(a.time, 6)} s -> {format_seconds(b.time, 6)} s). " + cause)
 
 
+def _largest_gap(frames: List[Frame]) -> Optional[str]:
+    """Describe the largest hole in the timeline if it is far beyond normal.
+
+    Healthy recordings, variable frame rate included, stay within a few times
+    their usual frame spacing. A hole of over 1 s and 10x the usual spacing
+    means frames are missing: undecodable data, or a recording that paused.
+    """
+    gaps = sorted(((b.time - a.time, a, b) for a, b in zip(frames, frames[1:])),
+                  key=lambda g: g[0])
+    if len(gaps) < 2:
+        return None
+    usual = gaps[len(gaps) // 2][0]
+    size, a, b = gaps[-1]
+    if size <= 1 or size <= 10 * usual:
+        return None
+    return (f"No frames between {format_seconds(a.time, 3)} s and {format_seconds(b.time, 3)} s "
+            f"({float(size):.1f} s; frames are usually {float(usual) * 1000:.0f} ms apart). "
+            "Unless the recording paused, the file is damaged there.")
+
+
 def _write_manifest(path: Path, frames: List[Frame], time_base: Fraction) -> None:
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -367,7 +395,12 @@ def _write_manifest(path: Path, frames: List[Frame], time_base: Fraction) -> Non
                         f"{time_base.numerator}/{time_base.denominator}", fr.source_index])
 
 
-def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int, str]], Fraction]:
+def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int, str]], Fraction, int]:
+    """Run ffmpeg; return the showinfo (n, pts, size) per kept frame, the time
+    base, and how many damage reports ffmpeg logged: corrupt packets anywhere,
+    errors once frames were coming out. Errors before the first frame are the
+    decoder skipping to a keyframe (a recording picked up mid-stream); those
+    frames are never output."""
     proc = subprocess.Popen(
         cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", creationflags=_CREATIONFLAGS,
@@ -384,10 +417,17 @@ def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int, str]
     tail: deque = deque(maxlen=40)       # last stderr lines, for error messages
     times: List[Tuple[int, int, str]] = []   # (n, pts, "WxH") per kept frame
     time_base: Optional[Fraction] = None
+    errors = 0
     try:
         for line in proc.stderr:  # type: ignore[union-attr]
+            level = _LEVEL_RE.search(line)
+            if level:
+                line = line[:level.start()] + line[level.end():]
             if "Parsed_showinfo" not in line:
                 tail.append(line)       # keep ffmpeg's own messages for error reports
+                if "Packet corrupt" in line or (
+                        times and level and level.group(1) in ("error", "fatal", "panic")):
+                    errors += 1
             if time_base is None:
                 m = _TB_RE.search(line)
                 if m and int(m.group(2)):
@@ -415,7 +455,7 @@ def _run_ffmpeg(cmd, progress, total, cancel) -> Tuple[List[Tuple[int, int, str]
         raise Cancelled("Cancelled.")
     if proc.returncode != 0:
         raise VsplitError(f"ffmpeg failed (exit {proc.returncode}):\n{''.join(tail).strip()}")
-    return times, time_base or Fraction(1)
+    return times, time_base or Fraction(1), errors
 
 
 def preview(video, *, rotate: int = 0, autorotate: bool = True,

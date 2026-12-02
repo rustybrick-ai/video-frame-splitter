@@ -134,3 +134,33 @@ def test_frames_closer_than_declared_rate(fmt, ext, vids, tmp_path):
     video = make_video(vids / f"closer.{ext}", rate="30", frames=60, setpts="N*N/200")
     res = split(video, tmp_path / "out", every=1, fmt=fmt)
     verify(res, video)          # every frame present, each with its exact time
+
+
+@pytest.mark.parametrize("timescale", [600, 11360, 12800, 15360, 30000, 1000000])
+def test_unusual_mp4_timescales(timescale, vids, tmp_path):
+    # timescales seen in real files; times must be exact whatever the base
+    video = make_video(vids / f"tscale_{timescale}.mp4", rate="30", frames=150,
+                       extra_out=["-video_track_timescale", str(timescale)])
+    res = split(video, tmp_path / "out", every=1, decimals=6)
+    assert res.time_base == Fraction(1, timescale)
+    exact = timescale % 30 == 0          # 11360 / 12800 ticks per frame are not whole
+    verify(res, video, nominal_rate=Fraction(30) if exact else None)
+
+
+def test_non_square_pixels_keep_the_stored_size(vids, tmp_path):
+    # e.g. DV/DVD 720x480 with SAR 320:321: images keep the stored pixels
+    video = make_video(vids / "sar.mp4", rate="30", frames=60,
+                       extra_out=["-aspect", "720:479"])
+    res = split(video, tmp_path / "out", every=1)
+    verify(res, video, nominal_rate=Fraction(30))
+
+
+def test_identical_consecutive_frames_are_all_kept(tmp_path):
+    from helpers import run
+    from vsplit.ffmpeg_tools import ffmpeg_path
+    still = tmp_path / "still.mp4"
+    run([ffmpeg_path(), "-v", "error", "-f", "lavfi", "-i", "color=gray:s=64x48:r=30",
+         "-frames:v", "90", "-c:v", "libx264", str(still)])
+    res = split(still, tmp_path / "out", every=1)
+    assert len(res.frames) == 90
+    assert res.frames[-1].path.name == "2.967.png"
